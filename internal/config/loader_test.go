@@ -269,3 +269,67 @@ func TestLoadRejectsEnabledIPv6FilterWithoutFile(t *testing.T) {
 		t.Fatalf("Load() error = %v, want IPv6 filter file validation error", err)
 	}
 }
+
+func TestLoadAppliesCloudflarePreferredDefaults(t *testing.T) {
+	path := writeConfig(t, "app:\n  name: Test Proxy\n")
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	settings := cfg.DNS.Policies.CloudflarePreferred
+	if settings.Enabled || settings.AllDomains {
+		t.Fatalf("Cloudflare preferred defaults = %+v, want disabled allowlist mode", settings)
+	}
+	if settings.CandidateIPsFile != "policies/cloudflare-low-latency-ips.txt" ||
+		settings.CloudflareRangesFile != "policies/cloudflare-ipv4-ranges.txt" ||
+		settings.DomainsFile != "policies/cloudflare-preferred-domains.json" {
+		t.Fatalf("Cloudflare preferred paths = %+v, want default policy paths", settings)
+	}
+}
+
+func TestLoadAcceptsCloudflarePreferredAllDomainMode(t *testing.T) {
+	path := writeConfig(t, `dns:
+  policies:
+    cloudflare_preferred:
+      enabled: true
+      all_domains: true
+      candidate_ips_file: policies/cloudflare-low-latency-ips.txt
+      cloudflare_ranges_file: policies/cloudflare-ipv4-ranges.txt
+`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if !cfg.DNS.Policies.CloudflarePreferred.Enabled || !cfg.DNS.Policies.CloudflarePreferred.AllDomains {
+		t.Fatalf("Cloudflare preferred configuration = %+v", cfg.DNS.Policies.CloudflarePreferred)
+	}
+}
+
+func TestLoadRejectsEnabledCloudflarePreferredWithoutCandidateFile(t *testing.T) {
+	path := writeConfig(t, `dns:
+  policies:
+    cloudflare_preferred:
+      enabled: true
+      all_domains: true
+      candidate_ips_file: ""
+      cloudflare_ranges_file: policies/cloudflare-ipv4-ranges.txt
+`)
+	if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "candidate_ips_file") {
+		t.Fatalf("Load() error = %v, want candidate_ips_file validation error", err)
+	}
+}
+
+func TestLoadRejectsEnabledCloudflarePreferredWithoutAllowlistFile(t *testing.T) {
+	path := writeConfig(t, `dns:
+  policies:
+    cloudflare_preferred:
+      enabled: true
+      all_domains: false
+      candidate_ips_file: policies/cloudflare-low-latency-ips.txt
+      cloudflare_ranges_file: policies/cloudflare-ipv4-ranges.txt
+      domains_file: ""
+`)
+	if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "domains_file") {
+		t.Fatalf("Load() error = %v, want domains_file validation error", err)
+	}
+}

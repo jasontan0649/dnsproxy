@@ -1,4 +1,4 @@
-# DNS Proxy 2.0 — Architecture through Phase 5
+# DNS Proxy 2.0 — Architecture through Phase 6
 
 ## Architectural overview
 
@@ -20,10 +20,11 @@ Phase 2 adds inbound UDP/TCP DNS service and outbound Google DoH resolution. Pha
 | `internal/policy/ecs` | Load and validate ECS profiles; derive peer ECS or accept ECS from trusted request clients; strip ECS when disabled | Own DNS listeners or perform upstream resolution |
 | `internal/policy/override` | Load and validate exact-domain IPv4 mappings; locally answer matching A queries | Modify AAAA responses, own storage lifecycle, or perform upstream resolution |
 | `internal/policy/ipv6filter` | Inspect AAAA, supporting A, and CNAME records against configured IPv4/IPv6/domain rules | Bind sockets, perform recursive client-pipeline lookups, or own resolver transport |
+| `internal/policy/cloudflarepreferred` | Validate tested Cloudflare candidate IPv4 addresses and replace eligible Cloudflare A answers using rendezvous hashing | Resolve DNS, perform reachability checks, or alter non-Cloudflare/AAAA records |
 | `internal/resolver` | Narrow upstream resolver interface | Apply response policies |
 | `internal/resolver/doh` | RFC 8484 HTTP transport to Google Public DNS | Decide which client requests should be accepted |
 
-Future packages such as `internal/policy/...`, `internal/storage`, and `internal/admin` should be introduced only when their implementation phases begin.
+Future packages such as `internal/storage` and `internal/admin` should be introduced only when their implementation phases begin.
 
 ## Dependency direction and request path
 
@@ -84,16 +85,20 @@ Validate response ID, opcode, response flag and question
       |
       v
 Post-upstream response processors
+  - Cloudflare preferred-IP policy runs only for A responses
+  - replace existing Cloudflare IPv4 A answers using hostname rendezvous hashing
+  - preserve non-Cloudflare answers, AAAA and unrelated DNS records
+  - expose the same A transformation through the internal supporting-A hook
   - IPv6 filter runs only for AAAA responses
   - inspect returned IPv6 and CNAME records
   - make a direct supporting A lookup when IPv4/CNAME rules require it
-  - bypass response processors for the internal lookup to prevent recursion
+  - supporting-A hooks run only for explicitly opted-in A policies; AAAA filtering is never recursively invoked
       |
       v
 Return upstream/filtered DNS message, or a DNS error response
 ```
 
-`internal/dnsserver` depends on the resolver interface, not the DoH package. The DoH implementation does not know about inbound transport or policy decisions. Local response policies (such as domain overrides) can answer an A query before upstream resolution. Post-upstream response processors (such as IPv6 filtering) operate only after the upstream response has been validated. The IPv6 processor receives a callback for a supporting A lookup; the engine reuses the prepared EDNS/ECS request metadata, checks local A response policies, and otherwise calls the resolver directly without recursively invoking the general response-processor pipeline. A dedicated optional supporting-A hook is available for future A-response transformations that are safe to apply to this internal lookup.
+`internal/dnsserver` depends on the resolver interface, not the DoH package. The DoH implementation does not know about inbound transport or policy decisions. Local response policies (such as domain overrides) can answer an A query before upstream resolution. Post-upstream response processors operate only after a valid upstream response. The Cloudflare preferred-IP processor changes only eligible existing Cloudflare A answers. The IPv6 processor receives a callback for a supporting A lookup; the engine reuses prepared EDNS/ECS metadata, checks local A response policies, and otherwise calls the resolver directly without recursively invoking the complete response-processor pipeline. Only processors implementing `SupportingAResponseProcessor` are applied to the internal A response, allowing Cloudflare preferred-IP selection to be reused without re-entering AAAA filtering.
 
 ## Phase 2 request and error semantics
 
@@ -101,7 +106,7 @@ Return upstream/filtered DNS message, or a DNS error response
 - Unsupported query types, classes, or opcodes receive `NOTIMP`.
 - A missing/multiple question or invalid/non-FQDN name receives `FORMERR`.
 - Upstream HTTP/network errors, malformed responses, or response identity mismatches receive `SERVFAIL`.
-- A valid upstream response is returned unchanged unless a configured response processor (currently IPv6 filtering for AAAA queries) explicitly transforms it.
+- A valid upstream response is returned unchanged unless a configured response processor explicitly transforms it. Cloudflare preferred-IP selection applies only to eligible A answers; IPv6 filtering applies only to AAAA responses.
 
 The miekg/dns server also rejects malformed DNS wire messages before the engine and records them through its invalid-message callback.
 
@@ -157,6 +162,12 @@ dns:
     ipv6_filter:
       enabled: false
       file: policies/ipv6_block.json
+    cloudflare_preferred:
+      enabled: false
+      all_domains: false
+      candidate_ips_file: policies/cloudflare-low-latency-ips.txt
+      cloudflare_ranges_file: policies/cloudflare-ipv4-ranges.txt
+      domains_file: policies/cloudflare-preferred-domains.json
 ```
 
 `dns.listen.udp` and `dns.listen.tcp` are independent host:port addresses. The upstream URL must be HTTPS; the timeout is a positive Go duration string. Unknown YAML fields are rejected so configuration cannot silently claim to enable a feature that has not been implemented.
@@ -194,10 +205,37 @@ No package-level mutable application state or hidden `init()` service initializa
 - ECS unit tests verify IPv4 `/24` and IPv6 `/64` masking, replacement of duplicate ECS options, peer/request/disabled modes, trusted-client restrictions, preservation of other EDNS options, no-IP behaviour, strict JSON loading, profile validation, and exact/longest-suffix domain selection.
 - Domain override tests verify strict JSON loading, domain and IPv4 validation, case-insensitive exact matching, local A-answer generation, AAAA pass-through, EDNS metadata on local replies, and upstream bypass for overridden A queries.
 - IPv6 filtering tests verify IPv4/IPv6 CIDR validation, allowed and blocked AAAA answers, CNAME exact/suffix matching, supporting A lookup for IPv4/CNAME rules, use of local A overrides, propagation of prepared EDNS settings, fail-closed supporting lookup errors, and that ordinary A queries are untouched.
+- Cloudflare preferred-IP tests verify strict candidate/range/domain loading, Cloudflare range membership, rendezvous hashing determinism and distribution, exact-domain allowlisting, replacement of only Cloudflare A answers, non-Cloudflare/AAAA/unrelated record preservation, TTL handling, duplicate replacement deduplication, no answer manufacture, and reuse by the internal supporting-A hook.
 - DoH tests use `httptest` to verify RFC 8484 POST headers and wire payload, HTTP status handling, content type, malformed/oversized body, and response identity.
 - DNS server integration tests bind a loopback ephemeral port and issue actual UDP and TCP DNS queries before checking graceful cancellation.
 - The GitHub Actions matrix runs native tests on Windows and Linux, and cross-builds Windows AMD64, Linux AMD64, and Linux ARM64.
 
 ## Deferred scope
 
-Domain overrides are exact-match IPv4 A-record rules loaded at startup; wildcard matching, hot reload, runtime editing, and atomic admin updates remain deferred to the administration phase. IPv6 filtering rules are also loaded at startup; hot reload remains deferred. Inbound DoT, Cloudflare preferred IPv4 substitution, administration APIs, client ACLs, rate limiting, systemd integration, and production deployment are still deferred.
+Domain overrides are exact-match IPv4 A-record rules loaded at startup; wildcard matching, hot reload, runtime editing, and atomic admin updates remain deferred to the administration phase. IPv6 filtering rules are also loaded at startup; hot reload remains deferred. Inbound DoT, administration APIs, client ACLs, rate limiting, systemd integration, and production deployment are still deferred.
+
+
+## Cloudflare preferred IPv4 policy
+
+`internal/policy/cloudflarepreferred` is an immutable response processor. It
+uses three external files: a tested candidate IPv4 list, Cloudflare's published
+IPv4 CIDR feed, and (in allowlist mode) a strict JSON exact-domain list. The
+Cloudflare CIDRs are data, not duplicated in source code. The maintained source
+is `https://www.cloudflare.com/ips-v4`; refresh the file deliberately during
+configuration maintenance. The service does not fetch the feed during DNS
+requests or startup. Candidates outside the currently configured Cloudflare
+prefixes fail validation.
+
+The processor replaces only existing Cloudflare IPv4 A records in the Answer
+section of successful IN-class A responses. It leaves non-Cloudflare A answers,
+AAAA/CNAME records, authority/additional sections, and responses with no eligible
+Cloudflare A record unchanged. It does not manufacture answers. When multiple
+Cloudflare A records for the same owner are replaced by the same selected IP,
+the duplicates are collapsed and the lowest original TTL is retained.
+
+The hostname-to-candidate mapping uses SHA-256 rendezvous hashing over the
+normalized hostname and candidate IP. The result is deterministic and does not
+depend on file order. The processor also implements the engine's explicit
+supporting-A hook, allowing Phase 5's internal A lookup to use the same mapping
+without recursively running the IPv6 filter. No health check or failover is
+performed.

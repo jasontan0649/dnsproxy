@@ -1,6 +1,6 @@
 # DNS Proxy 2.0
 
-A modular, cross-platform Go DNS proxy. The repository implements the clean foundation, core UDP/TCP DNS resolution, EDNS(0), ECS, exact-domain IPv4 overrides, and optional IPv4/IPv6/CNAME filtering for AAAA responses.
+A modular, cross-platform Go DNS proxy. The repository implements the clean foundation, core UDP/TCP DNS resolution, EDNS(0), ECS, exact-domain IPv4 overrides, and optional IPv4/IPv6/CNAME filtering for AAAA responses, and optional Cloudflare preferred IPv4 selection.
 
 ## Requirements
 
@@ -245,10 +245,90 @@ The filter runs only for IN-class AAAA queries after a valid upstream AAAA respo
 
 ## Not implemented yet
 
-Inbound DoT, Cloudflare preferred IP selection, policy hot reload, an administration interface, ACLs, and rate limiting remain planned. VPS deployment is intentionally deferred until the application is complete.
+Inbound DoT, policy hot reload, an administration interface, ACLs, and rate limiting remain planned. VPS deployment is intentionally deferred until the application is complete.
 
 ## Configuration scope
 
 Only settings actively used by the implemented features are accepted. Unknown YAML fields are rejected. Production configuration, policy data, TLS private keys, runtime data, and generated binaries must remain outside source control.
 
 See [`docs/architecture.md`](docs/architecture.md) for package boundaries, dependency direction, the request path, lifecycle design, and known scope limits.
+
+## Phase 6 — Cloudflare preferred IPv4 addresses
+
+The optional Cloudflare preferred-IP response processor is configured under
+`dns.policies.cloudflare_preferred`:
+
+```yaml
+dns:
+  policies:
+    cloudflare_preferred:
+      enabled: false
+      all_domains: false
+      candidate_ips_file: policies/cloudflare-low-latency-ips.txt
+      cloudflare_ranges_file: policies/cloudflare-ipv4-ranges.txt
+      domains_file: policies/cloudflare-preferred-domains.json
+```
+
+The candidate file contains one operator-tested IPv4 address per line. The
+pool may be empty; in that case the feature is enabled but responses remain
+unchanged. Every non-empty candidate must be an IPv4 address contained in one
+of the configured Cloudflare IPv4 CIDR prefixes. Duplicate candidates are
+deduplicated. Candidate addresses are never embedded in Go source code.
+
+`cloudflare-ipv4-ranges.txt` is the classification source used by the policy.
+The supplied snapshot is sourced from Cloudflare's official plain-text feed:
+<https://www.cloudflare.com/ips-v4>. Refresh it from that source when
+reviewing/updating the deployment configuration. For example, on PowerShell:
+
+```powershell
+Invoke-WebRequest -Uri "https://www.cloudflare.com/ips-v4" -OutFile .\configs\policies\cloudflare-ipv4-ranges.txt
+```
+
+On Debian/Ubuntu:
+
+```bash
+curl -fsS https://www.cloudflare.com/ips-v4 -o configs/policies/cloudflare-ipv4-ranges.txt
+```
+
+The application does not fetch or update provider ranges during DNS request
+processing. This keeps startup deterministic and avoids an implicit runtime
+network dependency. Candidate entries that are no longer inside the refreshed
+Cloudflare ranges cause startup validation to fail, so the candidate list can
+be reviewed at the same time.
+
+When `all_domains` is true, every eligible query hostname is considered. When
+false, `cloudflare-preferred-domains.json` is a strict JSON exact-domain
+allowlist:
+
+```json
+{
+  "domains": ["example.com", "www.example.net"]
+}
+```
+
+Domain matching is case-insensitive and ignores a trailing root dot. Wildcards
+and implicit subdomain matching are not supported. Only successful IN-class A
+responses are processed. The policy replaces existing Cloudflare IPv4 A
+records in the Answer section; it does not create A records, replace non-
+Cloudflare addresses, or modify AAAA, CNAME, authority, or additional records.
+
+A SHA-256 rendezvous (highest-random-weight) hash of the normalized hostname
+and each candidate address selects the preferred address. Selection does not
+depend on candidate-file order. The same hostname and unchanged candidate pool
+therefore select the same address. Adding or removing candidates remaps only
+hostnames whose highest score changes. If multiple Cloudflare A answers for
+one hostname are replaced by the same address, duplicate replacement records
+are collapsed and the lowest original TTL is retained.
+
+The same A-response transformation is exposed through the engine's explicit
+supporting-A hook, so Phase 5's internal upstream A lookup uses the same
+preferred-IP selection without recursively invoking the AAAA response processor.
+Explicit local A overrides are resolved before upstream response processors and
+remain authoritative. The
+feature does not perform reachability checks and does not guarantee that a
+selected address is currently reachable; health checking and failover remain
+out of scope.
+
+The policy is disabled by default. Enable it only after adding addresses you
+have tested from the intended ISP/network. Keep `all_domains: false` and use a
+small exact-domain allowlist while validating it.

@@ -32,10 +32,11 @@ type DNSConfig struct {
 }
 
 type DNSPoliciesConfig struct {
-	EDNS       EDNSConfig       `yaml:"edns"`
-	ECS        ECSConfig        `yaml:"ecs"`
-	Overrides  OverridesConfig  `yaml:"overrides"`
-	IPv6Filter IPv6FilterConfig `yaml:"ipv6_filter"`
+	EDNS                EDNSConfig                `yaml:"edns"`
+	ECS                 ECSConfig                 `yaml:"ecs"`
+	Overrides           OverridesConfig           `yaml:"overrides"`
+	IPv6Filter          IPv6FilterConfig          `yaml:"ipv6_filter"`
+	CloudflarePreferred CloudflarePreferredConfig `yaml:"cloudflare_preferred"`
 }
 
 // OverridesConfig controls exact-domain IPv4 A-record overrides.
@@ -55,6 +56,16 @@ type EDNSConfig struct {
 type IPv6FilterConfig struct {
 	Enabled bool   `yaml:"enabled"`
 	File    string `yaml:"file"`
+}
+
+// CloudflarePreferredConfig controls deterministic replacement of existing
+// Cloudflare IPv4 A answers with addresses from an operator-tested pool.
+type CloudflarePreferredConfig struct {
+	Enabled              bool   `yaml:"enabled"`
+	AllDomains           bool   `yaml:"all_domains"`
+	CandidateIPsFile     string `yaml:"candidate_ips_file"`
+	CloudflareRangesFile string `yaml:"cloudflare_ranges_file"`
+	DomainsFile          string `yaml:"domains_file"`
 }
 
 // ECSConfig controls EDNS Client Subnet request processing. ECS is disabled by
@@ -123,6 +134,13 @@ func Default() Config {
 				IPv6Filter: IPv6FilterConfig{
 					Enabled: false,
 					File:    "policies/ipv6_block.json",
+				},
+				CloudflarePreferred: CloudflarePreferredConfig{
+					Enabled:              false,
+					AllDomains:           false,
+					CandidateIPsFile:     "policies/cloudflare-low-latency-ips.txt",
+					CloudflareRangesFile: "policies/cloudflare-ipv4-ranges.txt",
+					DomainsFile:          "policies/cloudflare-preferred-domains.json",
 				},
 			},
 		},

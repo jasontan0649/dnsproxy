@@ -45,8 +45,8 @@ type ResponseProcessor interface {
 // SupportingAResponseProcessor is an explicit opt-in hook for processors that
 // also need to transform the internal A response used by another policy. The
 // IPv6 filter does not implement this interface, so the internal lookup cannot
-// recursively invoke AAAA filtering. Future A-response policies (for example,
-// preferred IPv4 substitution) can implement this interface deliberately.
+// recursively invoke AAAA filtering. A-only response policies such as preferred
+// IPv4 substitution can implement this interface deliberately.
 type SupportingAResponseProcessor interface {
 	ApplySupportingA(ctx context.Context, request, response *dns.Msg) (*dns.Msg, error)
 }

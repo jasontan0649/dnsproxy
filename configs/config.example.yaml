@@ -60,3 +60,14 @@ dns:
       # response processing. Disabled by default.
       enabled: false
       file: policies/ipv6_block.json
+
+    cloudflare_preferred:
+      # Disabled until you populate the candidate IP file with addresses tested
+      # from the intended network/ISP. Candidate IPs must belong to the
+      # Cloudflare IPv4 prefixes in cloudflare-ipv4-ranges.txt.
+      enabled: false
+      # true applies to all eligible domains; false uses an exact-domain list.
+      all_domains: false
+      candidate_ips_file: policies/cloudflare-low-latency-ips.txt
+      cloudflare_ranges_file: policies/cloudflare-ipv4-ranges.txt
+      domains_file: policies/cloudflare-preferred-domains.json

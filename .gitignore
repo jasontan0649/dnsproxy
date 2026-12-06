@@ -23,3 +23,6 @@ configs/config.local.yaml
 Thumbs.db
 /configs/config.local.yaml
 /.local-data/
+
+/configs/policies/cloudflare-low-latency-ips.txt
+/configs/policies/cloudflare-preferred-domains.json

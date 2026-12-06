@@ -111,6 +111,28 @@ func Validate(cfg Config) error {
 		return fmt.Errorf("dns.policies.ipv6_filter.file cannot be empty when IPv6 filtering is enabled")
 	}
 
+	cloudflare := cfg.DNS.Policies.CloudflarePreferred
+	for field, value := range map[string]string{
+		"candidate_ips_file":     cloudflare.CandidateIPsFile,
+		"cloudflare_ranges_file": cloudflare.CloudflareRangesFile,
+		"domains_file":           cloudflare.DomainsFile,
+	} {
+		if strings.ContainsRune(value, '\x00') {
+			return fmt.Errorf("dns.policies.cloudflare_preferred.%s contains a NUL character", field)
+		}
+	}
+	if cloudflare.Enabled {
+		if strings.TrimSpace(cloudflare.CandidateIPsFile) == "" {
+			return fmt.Errorf("dns.policies.cloudflare_preferred.candidate_ips_file cannot be empty when Cloudflare preferred-IP is enabled")
+		}
+		if strings.TrimSpace(cloudflare.CloudflareRangesFile) == "" {
+			return fmt.Errorf("dns.policies.cloudflare_preferred.cloudflare_ranges_file cannot be empty when Cloudflare preferred-IP is enabled")
+		}
+		if !cloudflare.AllDomains && strings.TrimSpace(cloudflare.DomainsFile) == "" {
+			return fmt.Errorf("dns.policies.cloudflare_preferred.domains_file cannot be empty when all_domains is false")
+		}
+	}
+
 	return nil
 }
 

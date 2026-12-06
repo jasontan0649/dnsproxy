@@ -16,6 +16,7 @@ import (
 	"github.com/jasontan0649/dnsproxy/internal/dnsserver"
 	"github.com/jasontan0649/dnsproxy/internal/logging"
 	"github.com/jasontan0649/dnsproxy/internal/platform"
+	cloudflarepreferred "github.com/jasontan0649/dnsproxy/internal/policy/cloudflarepreferred"
 	ecspolicy "github.com/jasontan0649/dnsproxy/internal/policy/ecs"
 	ednspolicy "github.com/jasontan0649/dnsproxy/internal/policy/edns"
 	ipv6filter "github.com/jasontan0649/dnsproxy/internal/policy/ipv6filter"
@@ -122,6 +123,23 @@ func run(args []string, stdout, stderr io.Writer) error {
 		}
 	}
 
+	var cloudflarePreferredPolicy *cloudflarepreferred.Policy
+	cloudflareSettings := cfg.DNS.Policies.CloudflarePreferred
+	cloudflareDomainsPath := ""
+	if cloudflareSettings.Enabled {
+		if !cloudflareSettings.AllDomains {
+			cloudflareDomainsPath = resolveConfigRelativePath(absoluteConfigPath, cloudflareSettings.DomainsFile)
+		}
+		cloudflarePreferredPolicy, err = cloudflarepreferred.Load(cloudflareSettings.AllDomains, cloudflarepreferred.Files{
+			CandidateIPs:     resolveConfigRelativePath(absoluteConfigPath, cloudflareSettings.CandidateIPsFile),
+			CloudflareRanges: resolveConfigRelativePath(absoluteConfigPath, cloudflareSettings.CloudflareRangesFile),
+			Domains:          cloudflareDomainsPath,
+		})
+		if err != nil {
+			return fmt.Errorf("load Cloudflare preferred-IP policy: %w", err)
+		}
+	}
+
 	if *checkConfig {
 		_, err := fmt.Fprintf(stdout, "Configuration is valid: %s\n", absoluteConfigPath)
 		return err
@@ -199,6 +217,24 @@ func run(args []string, stdout, stderr io.Writer) error {
 	}
 
 	var responseProcessors []dnsserver.ResponseProcessor
+	if cloudflarePreferredPolicy != nil {
+		responseProcessors = append(responseProcessors, cloudflarePreferredPolicy)
+		logger.Info("Cloudflare preferred-IP policy enabled",
+			"candidate_ips", cloudflarePreferredPolicy.CandidateCount(),
+			"cloudflare_ipv4_ranges", cloudflarePreferredPolicy.CloudflareRangeCount(),
+			"all_domains", cloudflareSettings.AllDomains,
+			"allowlisted_domains", cloudflarePreferredPolicy.AllowlistCount(),
+			"candidate_ips_file", resolveConfigRelativePath(absoluteConfigPath, cloudflareSettings.CandidateIPsFile),
+			"cloudflare_ranges_file", resolveConfigRelativePath(absoluteConfigPath, cloudflareSettings.CloudflareRangesFile),
+			"domains_file", cloudflareDomainsPath,
+		)
+		if cloudflarePreferredPolicy.CandidateCount() == 0 {
+			logger.Warn("Cloudflare preferred-IP candidate pool is empty; eligible A responses will remain unchanged")
+		}
+	} else {
+		logger.Info("Cloudflare preferred-IP policy disabled")
+	}
+
 	if ipv6FilterPolicy != nil {
 		ipv4Rules, ipv6Rules, cnameRules := ipv6FilterPolicy.Counts()
 		responseProcessors = append(responseProcessors, ipv6FilterPolicy)
