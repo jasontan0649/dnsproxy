@@ -1,7 +1,6 @@
 package config
 
-// Config contains platform-independent application settings. Feature-specific
-// settings are introduced with the implementation of each feature phase.
+// Config contains platform-independent application settings.
 type Config struct {
 	App     AppConfig     `yaml:"app"`
 	Logging LoggingConfig `yaml:"logging"`
@@ -25,10 +24,35 @@ type PathsConfig struct {
 	DataDir string `yaml:"data_dir"`
 }
 
-// DNSConfig contains the Phase 2 inbound listener and upstream resolver settings.
+// DNSConfig contains inbound listener, upstream resolver, and DNS policy settings.
 type DNSConfig struct {
 	Listen   DNSListenConfig   `yaml:"listen"`
 	Upstream DNSUpstreamConfig `yaml:"upstream"`
+	Policies DNSPoliciesConfig `yaml:"policies"`
+}
+
+type DNSPoliciesConfig struct {
+	EDNS EDNSConfig `yaml:"edns"`
+	ECS  ECSConfig  `yaml:"ecs"`
+}
+
+// EDNSConfig controls the EDNS(0) OPT record added to upstream DNS requests.
+type EDNSConfig struct {
+	Enabled        bool   `yaml:"enabled"`
+	UDPPayloadSize uint16 `yaml:"udp_payload_size"`
+	DNSSECOK       bool   `yaml:"dnssec_ok"`
+}
+
+// ECSConfig controls EDNS Client Subnet request processing. ECS is disabled by
+// default because it sends a client-derived subnet to the upstream resolver.
+type ECSConfig struct {
+	Enabled                  bool     `yaml:"enabled"`
+	ClientSubnetMode         string   `yaml:"client_subnet_mode"`
+	TrustedClientCIDRs       []string `yaml:"trusted_client_cidrs"`
+	DefaultProfile           string   `yaml:"default_profile"`
+	ProfilesFile             string   `yaml:"profiles_file"`
+	OptimizationProfilesFile string   `yaml:"optimization_profiles_file"`
+	DomainProfilesFile       string   `yaml:"domain_profiles_file"`
 }
 
 type DNSListenConfig struct {
@@ -62,6 +86,22 @@ func Default() Config {
 			Upstream: DNSUpstreamConfig{
 				URL:     "https://dns.google/dns-query",
 				Timeout: "5s",
+			},
+			Policies: DNSPoliciesConfig{
+				EDNS: EDNSConfig{
+					Enabled:        false,
+					UDPPayloadSize: 1232,
+					DNSSECOK:       false,
+				},
+				ECS: ECSConfig{
+					Enabled:                  false,
+					ClientSubnetMode:         "peer",
+					TrustedClientCIDRs:       []string{},
+					DefaultProfile:           "default",
+					ProfilesFile:             "policies/ecs-profiles.json",
+					OptimizationProfilesFile: "policies/ecs-optimization-profiles.json",
+					DomainProfilesFile:       "policies/domain-ecs-profiles.json",
+				},
 			},
 		},
 	}

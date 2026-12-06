@@ -1,6 +1,6 @@
 # DNS Proxy 2.0
 
-A modular, cross-platform Go DNS proxy. The repository currently implements **Phase 1 — Clean Foundation** and **Phase 2 — Core DNS Functionality**: strict YAML configuration, structured logging, an A/AAAA DNS processing engine, UDP/TCP listeners, and a Google Public DNS RFC 8484 DoH resolver.
+A modular, cross-platform Go DNS proxy. The repository implements **Phase 1 — Clean Foundation**, **Phase 2 — Core DNS Functionality**, and **Phase 3 — EDNS Client Subnet (ECS)**: strict YAML configuration, structured logging, UDP/TCP DNS listeners, a Google Public DNS RFC 8484 DoH resolver, and an independently configurable ECS request policy.
 
 ## Requirements
 
@@ -75,16 +75,15 @@ Start the server:
 go run .\cmd\dnsproxy --config .\configs\config.local.yaml
 ```
 
-On Windows, test in a second terminal using interactive `nslookup`:
+For manual tests, use Doggo from a second terminal (replace port 5353 if your local configuration uses another port):
 
-```text
-nslookup
-set port=5353
-server 127.0.0.1
-example.com
+```powershell
+doggo A example.com @udp://127.0.0.1:5353 --timeout=10s --time
+doggo AAAA example.com @udp://127.0.0.1:5353 --timeout=10s --time
+doggo A example.com @tcp://127.0.0.1:5353 --timeout=10s --time
 ```
 
-Exit `nslookup` with `exit`. Use `Ctrl+C` in the server terminal to stop DNS Proxy 2.0.
+Use `Ctrl+C` in the server terminal to stop DNS Proxy 2.0.
 
 The opt-in external integration test can be run when network access to Google Public DNS is available:
 
@@ -93,6 +92,63 @@ $env:DNSPROXY_INTEGRATION = '1'
 go test ./internal/resolver/doh -run TestGoogleDoHLiveResolution -v
 Remove-Item Env:DNSPROXY_INTEGRATION
 ```
+
+
+## Phase 3 — EDNS Client Subnet
+
+ECS is implemented as an independent request policy and is **disabled by default**. In `peer` mode, the policy derives the client address from the inbound UDP/TCP peer address, removes ECS options supplied by the client, and injects exactly one ECS option into the upstream request copy. In `request` mode, it accepts one valid client-supplied ECS option only from a peer in `trusted_client_cidrs`. In `disabled` mode, supplied ECS options are stripped and no replacement is injected. Other EDNS options are preserved.
+
+The three external JSON policy files are located by default relative to the active YAML configuration file:
+
+- `policies/ecs-profiles.json` defines named ECS profiles and their optimization-profile references.
+- `policies/ecs-optimization-profiles.json` defines IPv4 and IPv6 source prefix lengths.
+- `policies/domain-ecs-profiles.json` maps exact domains or suffixes to named ECS profiles.
+
+The supplied `balanced` optimization profile uses IPv4 `/24` and IPv6 `/64`. `regional` uses `/16` and `/48`; `precise` uses `/32` and `/128`. ECS `source_scope` defaults to `0`. Exact domain rules take precedence over suffix rules; among suffix rules, the longest matching suffix wins. Suffix matching includes both the apex domain and its subdomains. The configured `source_scope` must be `0`, as RFC 7871 requires for ECS queries. If a client includes an ECS option, its source prefix length is treated as a privacy ceiling: the proxy never sends a more-specific prefix than the client allowed. A client `/0` request suppresses outgoing client-subnet disclosure.
+
+To enable ECS in `configs/config.local.yaml`, add:
+
+```yaml
+dns:
+  policies:
+    ecs:
+      enabled: true
+      default_profile: default
+      profiles_file: policies/ecs-profiles.json
+      optimization_profiles_file: policies/ecs-optimization-profiles.json
+      domain_profiles_file: policies/domain-ecs-profiles.json
+```
+
+The policy files are templates in `configs/policies/`. In production, keep their deployed copies beside the production YAML file (for example, `/etc/dnsproxy/policies/` on Linux or `%ProgramData%\DNSProxy\policies\` on Windows). ECS sends a client subnet to the configured upstream resolver; enable it only if that disclosure is acceptable for your deployment.
+
+ECS supports three client-subnet modes:
+
+- `peer`: ignore any client-supplied ECS and derive a subnet from the actual UDP/TCP peer address (the default and recommended production mode).
+- `request`: accept one valid ECS option supplied by the DNS request only when the transport peer matches one of `trusted_client_cidrs`. Untrusted peers fall back to peer-derived ECS. This is useful for controlled tests and explicitly trusted forwarders.
+- `disabled`: remove client-supplied ECS and never inject ECS.
+
+Example trusted request-mode configuration for local Doggo testing (merge this under `dns.policies`):
+
+```yaml
+dns:
+  policies:
+    edns:
+      enabled: true
+      udp_payload_size: 1232
+      dnssec_ok: false
+    ecs:
+      enabled: true
+      client_subnet_mode: request
+      trusted_client_cidrs:
+        - "127.0.0.1/32"
+        - "::1/128"
+      default_profile: default
+      profiles_file: policies/ecs-profiles.json
+      optimization_profiles_file: policies/ecs-optimization-profiles.json
+      domain_profiles_file: policies/domain-ecs-profiles.json
+```
+
+EDNS(0) configuration is independent of ECS. When enabled, the EDNS policy ensures one OPT record, applies the configured UDP payload size, and sets or clears the DNSSEC OK (DO) bit while preserving other EDNS options. The ECS policy then adds, replaces, or strips only the ECS option. `dnssec_ok: true` requests DNSSEC-related records; it does not make this proxy a DNSSEC validator. The implementation logs the actual upstream EDNS/ECS settings at DEBUG level.
 
 ## CLI
 
@@ -122,7 +178,7 @@ On Windows, run `./scripts/test-all.ps1` from PowerShell to run native tests and
 
 ## Not implemented yet
 
-Phase 2 does **not** include DoT, ECS, domain overrides, IPv6 filtering, Cloudflare preferred IP selection, policy hot reload, an administration interface, ACLs, or rate limiting. These will be introduced in their planned phases. VPS deployment is intentionally deferred until the application is complete.
+Phase 3 does **not** include DoT, domain overrides, IPv6 filtering, Cloudflare preferred IP selection, policy hot reload, an administration interface, ACLs, or rate limiting. These will be introduced in their planned phases. VPS deployment is intentionally deferred until the application is complete.
 
 ## Configuration scope
 

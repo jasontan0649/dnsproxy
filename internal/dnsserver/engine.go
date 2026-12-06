@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -11,26 +13,49 @@ import (
 	"github.com/miekg/dns"
 )
 
-// Engine is the central DNS request processor. Phase 2 supports IN-class A
-// and AAAA questions; policy stages will be added in later phases.
-type Engine struct {
-	upstream resolver.Resolver
-	logger   *slog.Logger
+// Engine is the central DNS request processor. It validates A/AAAA queries,
+// applies the configured request policy to an upstream copy, and resolves it.
+// RequestPolicy modifies only the upstream copy of a validated DNS request.
+// The transport peer address is supplied separately so client identity is not
+// inferred from untrusted DNS payload fields.
+type RequestPolicy interface {
+	Apply(request *dns.Msg, clientIP netip.Addr) error
 }
 
-func NewEngine(upstream resolver.Resolver, logger *slog.Logger) (*Engine, error) {
+type Engine struct {
+	upstream        resolver.Resolver
+	logger          *slog.Logger
+	requestPolicies []RequestPolicy
+}
+
+func NewEngine(upstream resolver.Resolver, logger *slog.Logger, requestPolicies ...RequestPolicy) (*Engine, error) {
 	if upstream == nil {
 		return nil, fmt.Errorf("upstream resolver cannot be nil")
 	}
 	if logger == nil {
 		return nil, fmt.Errorf("logger cannot be nil")
 	}
-	return &Engine{upstream: upstream, logger: logger}, nil
+	for index, requestPolicy := range requestPolicies {
+		if requestPolicy == nil {
+			return nil, fmt.Errorf("DNS request policy at index %d cannot be nil", index)
+		}
+	}
+	return &Engine{
+		upstream:        upstream,
+		logger:          logger,
+		requestPolicies: append([]RequestPolicy(nil), requestPolicies...),
+	}, nil
 }
 
 // Process validates and resolves one DNS request. It returns DNS protocol
 // errors as DNS responses; only internal programming errors are logged.
 func (e *Engine) Process(ctx context.Context, request *dns.Msg) *dns.Msg {
+	return e.ProcessFromClient(ctx, request, netip.Addr{})
+}
+
+// ProcessFromClient processes a DNS request using the address of the connected
+// client. Policies receive this address and modify only a copy sent upstream.
+func (e *Engine) ProcessFromClient(ctx context.Context, request *dns.Msg, clientIP netip.Addr) *dns.Msg {
 	if ctx == nil {
 		return errorResponse(request, dns.RcodeFormatError)
 	}
@@ -58,7 +83,22 @@ func (e *Engine) Process(ctx context.Context, request *dns.Msg) *dns.Msg {
 		return errorResponse(request, dns.RcodeNotImplemented)
 	}
 
-	response, err := e.upstream.Exchange(ctx, request.Copy())
+	upstreamRequest := request.Copy()
+	for index, requestPolicy := range e.requestPolicies {
+		if err := requestPolicy.Apply(upstreamRequest, clientIP); err != nil {
+			e.logger.Error("DNS request policy failed",
+				"policy_index", index,
+				"name", question.Name,
+				"qtype", dns.TypeToString[question.Qtype],
+				"error", err,
+			)
+			return errorResponse(request, dns.RcodeServerFailure)
+		}
+	}
+
+	e.logUpstreamEDNS(upstreamRequest, question)
+
+	response, err := e.upstream.Exchange(ctx, upstreamRequest)
 	if err != nil {
 		e.logger.Warn("upstream DNS resolution failed",
 			"name", question.Name,
@@ -119,7 +159,11 @@ func (e *Engine) ServeDNS(writer dns.ResponseWriter, request *dns.Msg) {
 		"questions", questionCount,
 	)
 
-	response := e.Process(context.Background(), request)
+	var clientIP netip.Addr
+	if writer != nil {
+		clientIP = clientIPFromRemoteAddr(writer.RemoteAddr())
+	}
+	response := e.ProcessFromClient(context.Background(), request, clientIP)
 
 	if response == nil {
 		e.logger.Error("DNS engine returned a nil response",
@@ -191,4 +235,54 @@ func validateUpstreamResponse(request, response *dns.Msg) error {
 		}
 	}
 	return nil
+}
+
+func clientIPFromRemoteAddr(remote net.Addr) netip.Addr {
+	if remote == nil {
+		return netip.Addr{}
+	}
+	host, _, err := net.SplitHostPort(remote.String())
+	if err != nil {
+		host = strings.Trim(remote.String(), "[]")
+	}
+	address, err := netip.ParseAddr(strings.Trim(host, "[]"))
+	if err != nil {
+		return netip.Addr{}
+	}
+	address = address.Unmap()
+	if address.Is6() && address.Zone() != "" {
+		address = address.WithZone("")
+	}
+	return address
+}
+
+// logUpstreamEDNS exposes the actual EDNS options sent to the configured
+// upstream at DEBUG level. This is especially useful for verifying trusted
+// request-mode ECS without relying on response-side EDNS echo behaviour.
+func (e *Engine) logUpstreamEDNS(request *dns.Msg, question dns.Question) {
+	if request == nil {
+		return
+	}
+	opt := request.IsEdns0()
+	if opt == nil {
+		return
+	}
+	e.logger.Debug("upstream DNS EDNS settings",
+		"name", question.Name,
+		"qtype", dns.TypeToString[question.Qtype],
+		"udp_payload_size", opt.UDPSize(),
+		"dnssec_ok", opt.Hdr.Ttl&(1<<15) != 0,
+		"option_count", len(opt.Option),
+	)
+	for _, option := range opt.Option {
+		if subnet, ok := option.(*dns.EDNS0_SUBNET); ok {
+			e.logger.Debug("upstream DNS ECS option",
+				"name", question.Name,
+				"family", subnet.Family,
+				"source_prefix", subnet.SourceNetmask,
+				"scope_prefix", subnet.SourceScope,
+				"subnet", subnet.Address.String(),
+			)
+		}
+	}
 }

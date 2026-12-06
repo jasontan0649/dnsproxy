@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -52,6 +53,46 @@ func Validate(cfg Config) error {
 	timeout, err := time.ParseDuration(strings.TrimSpace(cfg.DNS.Upstream.Timeout))
 	if err != nil || timeout <= 0 {
 		return fmt.Errorf("dns.upstream.timeout must be a positive Go duration such as 5s or 1500ms")
+	}
+
+	if cfg.DNS.Policies.EDNS.Enabled {
+		payloadSize := cfg.DNS.Policies.EDNS.UDPPayloadSize
+		if payloadSize < 512 || payloadSize > 4096 {
+			return fmt.Errorf("dns.policies.edns.udp_payload_size must be between 512 and 4096 when EDNS is enabled")
+		}
+	}
+
+	ecs := cfg.DNS.Policies.ECS
+	mode := strings.ToLower(strings.TrimSpace(ecs.ClientSubnetMode))
+	if mode == "" {
+		mode = "peer"
+	}
+	switch mode {
+	case "peer", "request", "disabled":
+	default:
+		return fmt.Errorf("dns.policies.ecs.client_subnet_mode must be peer, request, or disabled")
+	}
+	for index, cidr := range ecs.TrustedClientCIDRs {
+		if _, err := netip.ParsePrefix(strings.TrimSpace(cidr)); err != nil {
+			return fmt.Errorf("dns.policies.ecs.trusted_client_cidrs[%d] is invalid: %w", index, err)
+		}
+	}
+	if ecs.Enabled && mode == "request" && len(ecs.TrustedClientCIDRs) == 0 {
+		return fmt.Errorf("dns.policies.ecs.trusted_client_cidrs must contain at least one CIDR when client_subnet_mode is request")
+	}
+	if ecs.Enabled && mode != "disabled" {
+		if strings.TrimSpace(ecs.DefaultProfile) == "" {
+			return fmt.Errorf("dns.policies.ecs.default_profile cannot be empty when ECS is enabled")
+		}
+		if strings.TrimSpace(ecs.ProfilesFile) == "" {
+			return fmt.Errorf("dns.policies.ecs.profiles_file cannot be empty when ECS is enabled")
+		}
+		if strings.TrimSpace(ecs.OptimizationProfilesFile) == "" {
+			return fmt.Errorf("dns.policies.ecs.optimization_profiles_file cannot be empty when ECS is enabled")
+		}
+		if strings.TrimSpace(ecs.DomainProfilesFile) == "" {
+			return fmt.Errorf("dns.policies.ecs.domain_profiles_file cannot be empty when ECS is enabled")
+		}
 	}
 
 	return nil

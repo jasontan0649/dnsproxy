@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/jasontan0649/dnsproxy/internal/app"
@@ -15,6 +16,8 @@ import (
 	"github.com/jasontan0649/dnsproxy/internal/dnsserver"
 	"github.com/jasontan0649/dnsproxy/internal/logging"
 	"github.com/jasontan0649/dnsproxy/internal/platform"
+	ecspolicy "github.com/jasontan0649/dnsproxy/internal/policy/ecs"
+	ednspolicy "github.com/jasontan0649/dnsproxy/internal/policy/edns"
 	"github.com/jasontan0649/dnsproxy/internal/resolver/doh"
 )
 
@@ -77,6 +80,26 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 
+	var ecsRequestPolicy *ecspolicy.Policy
+	ecsSettings := cfg.DNS.Policies.ECS
+	ecsMode := strings.ToLower(strings.TrimSpace(ecsSettings.ClientSubnetMode))
+	if ecsMode == "" {
+		ecsMode = string(ecspolicy.ModePeer)
+	}
+	if ecsSettings.Enabled && ecsMode != string(ecspolicy.ModeDisabled) {
+		ecsRequestPolicy, err = ecspolicy.LoadWithOptions(ecsSettings.DefaultProfile, ecspolicy.FilePaths{
+			Profiles:             resolveConfigRelativePath(absoluteConfigPath, ecsSettings.ProfilesFile),
+			OptimizationProfiles: resolveConfigRelativePath(absoluteConfigPath, ecsSettings.OptimizationProfilesFile),
+			DomainProfiles:       resolveConfigRelativePath(absoluteConfigPath, ecsSettings.DomainProfilesFile),
+		}, ecspolicy.PolicyOptions{
+			ClientSubnetMode:   ecspolicy.ClientSubnetMode(ecsMode),
+			TrustedClientCIDRs: ecsSettings.TrustedClientCIDRs,
+		})
+		if err != nil {
+			return fmt.Errorf("load ECS policy: %w", err)
+		}
+	}
+
 	if *checkConfig {
 		_, err := fmt.Fprintf(stdout, "Configuration is valid: %s\n", absoluteConfigPath)
 		return err
@@ -110,7 +133,39 @@ func run(args []string, stdout, stderr io.Writer) error {
 	}
 	defer upstream.CloseIdleConnections()
 
-	engine, err := dnsserver.NewEngine(upstream, logger)
+	var requestPolicies []dnsserver.RequestPolicy
+
+	ednsSettings := cfg.DNS.Policies.EDNS
+	ednsRequestPolicy, err := ednspolicy.NewPolicy(ednsSettings.Enabled, ednsSettings.UDPPayloadSize, ednsSettings.DNSSECOK)
+	if err != nil {
+		return fmt.Errorf("initialise EDNS policy: %w", err)
+	}
+	if ednsSettings.Enabled {
+		requestPolicies = append(requestPolicies, ednsRequestPolicy)
+		logger.Info("EDNS policy enabled",
+			"udp_payload_size", ednsSettings.UDPPayloadSize,
+			"dnssec_ok", ednsSettings.DNSSECOK,
+		)
+	}
+
+	if ecsRequestPolicy != nil {
+		requestPolicies = append(requestPolicies, ecsRequestPolicy)
+		logger.Info("ECS policy enabled",
+			"client_subnet_mode", ecsMode,
+			"default_profile", ecsSettings.DefaultProfile,
+			"trusted_client_cidrs", ecsSettings.TrustedClientCIDRs,
+			"profiles_file", resolveConfigRelativePath(absoluteConfigPath, ecsSettings.ProfilesFile),
+			"optimization_profiles_file", resolveConfigRelativePath(absoluteConfigPath, ecsSettings.OptimizationProfilesFile),
+			"domain_profiles_file", resolveConfigRelativePath(absoluteConfigPath, ecsSettings.DomainProfilesFile),
+		)
+	} else {
+		// Always strip client-supplied ECS when the feature is disabled, rather
+		// than accidentally forwarding an untrusted ECS option upstream.
+		requestPolicies = append(requestPolicies, ecspolicy.NewDisabledPolicy())
+		logger.Info("ECS policy disabled or set to disabled mode")
+	}
+
+	engine, err := dnsserver.NewEngine(upstream, logger, requestPolicies...)
 	if err != nil {
 		return fmt.Errorf("initialise DNS engine: %w", err)
 	}
@@ -138,4 +193,11 @@ func run(args []string, stdout, stderr io.Writer) error {
 	defer cancel()
 
 	return application.Run(ctx)
+}
+
+func resolveConfigRelativePath(configFile, configuredPath string) string {
+	if filepath.IsAbs(configuredPath) {
+		return filepath.Clean(configuredPath)
+	}
+	return filepath.Clean(filepath.Join(filepath.Dir(configFile), configuredPath))
 }

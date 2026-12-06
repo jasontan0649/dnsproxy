@@ -1,10 +1,10 @@
-# DNS Proxy 2.0 — Phase 1 and Phase 2 Architecture
+# DNS Proxy 2.0 — Phase 1, Phase 2 and Phase 3 Architecture
 
 ## Architectural overview
 
 DNS Proxy 2.0 uses a small, explicit composition root. `cmd/dnsproxy` parses command-line options, selects platform defaults, loads configuration, constructs the logger and resolver, creates the DNS engine and listeners, injects the long-running DNS service into `internal/app`, and installs the platform-appropriate shutdown signal context.
 
-Phase 2 adds inbound UDP/TCP DNS service and outbound Google DoH resolution. The same handler and engine are shared by UDP and TCP; the transport does not determine query-policy behaviour.
+Phase 2 adds inbound UDP/TCP DNS service and outbound Google DoH resolution. Phase 3 adds ECS as an independent request policy. The same handler and engine are shared by UDP and TCP; the transport does not determine query-policy behaviour.
 
 ## Package responsibilities
 
@@ -15,7 +15,9 @@ Phase 2 adds inbound UDP/TCP DNS service and outbound Google DoH resolution. The
 | `internal/config` | YAML decoding, defaults, strict validation | Start listeners or resolve DNS |
 | `internal/platform` | OS-specific default paths and process signals | Contain DNS processing |
 | `internal/logging` | Construct configured `slog` logger | Own a package-global logger |
-| `internal/dnsserver` | UDP/TCP lifecycle, request validation, DNS engine | Know DoH HTTP details or contain future policy-specific logic |
+| `internal/dnsserver` | UDP/TCP lifecycle, request validation, DNS engine and request-policy orchestration | Know DoH HTTP details or contain policy-specific logic |
+| `internal/policy/edns` | Ensure one EDNS(0) OPT record and apply configured UDP payload size and DNSSEC OK bit | Select or rewrite ECS subnets |
+| `internal/policy/ecs` | Load and validate ECS profiles; derive peer ECS or accept ECS from trusted request clients; strip ECS when disabled | Own DNS listeners or perform upstream resolution |
 | `internal/resolver` | Narrow upstream resolver interface | Apply response policies |
 | `internal/resolver/doh` | RFC 8484 HTTP transport to Google Public DNS | Decide which client requests should be accepted |
 
@@ -49,7 +51,20 @@ DNS Engine
   - validate query flag and opcode
   - require exactly one fully-qualified question
   - require class IN
-  - accept only A and AAAA for Phase 2
+  - accept only A and AAAA
+      |
+      v
+EDNS request policy (when enabled)
+  - ensure one OPT record
+  - set UDP payload size and DNSSEC OK bit
+  - preserve existing EDNS options
+      |
+      v
+ECS request policy
+  - peer mode: derive subnet from transport peer
+  - request mode: accept one valid ECS option from a trusted peer
+  - disabled mode: strip ECS without replacement
+  - select a named profile for peer-derived subnets
       |
       v
 resolver.Resolver interface
@@ -68,7 +83,7 @@ Return upstream DNS message, or a DNS error response
 
 ## Phase 2 request and error semantics
 
-- A single IN-class A or AAAA question is forwarded unchanged at the DNS-message level (the request is copied before being handed to the resolver).
+- A single IN-class A or AAAA question is copied before being handed to the resolver. The EDNS policy (when enabled) configures the OPT payload size and DO bit. The ECS policy strips or replaces only ECS options, preserving unrelated EDNS options.
 - Unsupported query types, classes, or opcodes receive `NOTIMP`.
 - A missing/multiple question or invalid/non-FQDN name receives `FORMERR`.
 - Upstream HTTP/network errors, malformed responses, or response identity mismatches receive `SERVFAIL`.
@@ -109,6 +124,19 @@ dns:
   upstream:
     url: "https://dns.google/dns-query"
     timeout: 5s
+  policies:
+    edns:
+      enabled: false
+      udp_payload_size: 1232
+      dnssec_ok: false
+    ecs:
+      enabled: false
+      client_subnet_mode: peer
+      trusted_client_cidrs: []
+      default_profile: default
+      profiles_file: policies/ecs-profiles.json
+      optimization_profiles_file: policies/ecs-optimization-profiles.json
+      domain_profiles_file: policies/domain-ecs-profiles.json
 ```
 
 `dns.listen.udp` and `dns.listen.tcp` are independent host:port addresses. The upstream URL must be HTTPS; the timeout is a positive Go duration string. Unknown YAML fields are rejected so configuration cannot silently claim to enable a feature that has not been implemented.
@@ -134,17 +162,20 @@ Only the platform package knows OS-specific defaults. Runtime code never infers 
 6. Construct the DNS engine with the resolver interface and logger.
 7. Construct the UDP/TCP server with the engine as its `dns.Handler`.
 8. Inject the DNS server into `app.Application` as a long-running service.
-9. Run under an OS-aware signal context; cancellation shuts down both listeners.
+9. Construct the EDNS request policy when enabled. If ECS is enabled in `peer` or `request` mode, resolve its JSON policy paths relative to the active YAML file, load and validate all profile references and trusted CIDRs, and inject it into the DNS engine. Otherwise inject a stripping ECS policy so client-supplied ECS is never forwarded accidentally.
+10. Run under an OS-aware signal context; cancellation shuts down both listeners.
 
 No package-level mutable application state or hidden `init()` service initialization is used.
 
 ## Testing strategy
 
-- Engine unit tests use an in-memory resolver fake to verify A/AAAA forwarding, unsupported query types, malformed question sets, upstream failure and mismatched upstream responses.
+- Engine unit tests use an in-memory resolver fake to verify A/AAAA forwarding, unsupported query types, malformed question sets, upstream failure, mismatched upstream responses, request-policy injection and transport-peer IP extraction.
+- EDNS unit tests verify OPT creation, UDP payload size, DO-bit handling, preservation of existing options, and consolidation of multiple OPT records.
+- ECS unit tests verify IPv4 `/24` and IPv6 `/64` masking, replacement of duplicate ECS options, peer/request/disabled modes, trusted-client restrictions, preservation of other EDNS options, no-IP behaviour, strict JSON loading, profile validation, and exact/longest-suffix domain selection.
 - DoH tests use `httptest` to verify RFC 8484 POST headers and wire payload, HTTP status handling, content type, malformed/oversized body, and response identity.
 - DNS server integration tests bind a loopback ephemeral port and issue actual UDP and TCP DNS queries before checking graceful cancellation.
 - The GitHub Actions matrix runs native tests on Windows and Linux, and cross-builds Windows AMD64, Linux AMD64, and Linux ARM64.
 
 ## Deferred scope
 
-Phase 2 does not implement inbound DoT, ECS, domain overrides, IPv6 filtering, Cloudflare preferred IPv4 substitution, policy hot reload, administration APIs, client ACLs, rate limiting, systemd integration, or production deployment. Each feature is to be introduced with its own tests and configuration contract in its planned phase.
+Phase 3 does not implement inbound DoT, domain overrides, IPv6 filtering, Cloudflare preferred IPv4 substitution, policy hot reload, administration APIs, client ACLs, rate limiting, systemd integration, or production deployment. Each feature is to be introduced with its own tests and configuration contract in its planned phase.

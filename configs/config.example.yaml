@@ -1,4 +1,4 @@
-# DNS Proxy 2.0 - Phase 2 example configuration.
+# DNS Proxy 2.0 example configuration.
 # Copy this file to config.local.yaml for local development.
 # Relative paths are resolved from the directory containing this YAML file.
 
@@ -28,3 +28,23 @@ dns:
     # RFC 8484 binary DNS message endpoint (not Google's JSON API).
     url: "https://dns.google/dns-query"
     timeout: 5s
+
+  policies:
+    edns:
+      # EDNS(0) settings are independent of the ECS option.
+      enabled: false
+      udp_payload_size: 1232
+      dnssec_ok: false
+
+    ecs:
+      # ECS is disabled by default because it discloses client subnet data.
+      enabled: false
+      # peer: derive ECS from the transport peer IP.
+      # request: accept a supplied ECS option only from trusted_client_cidrs.
+      # disabled: strip ECS and never inject it.
+      client_subnet_mode: peer
+      trusted_client_cidrs: []
+      default_profile: default
+      profiles_file: policies/ecs-profiles.json
+      optimization_profiles_file: policies/ecs-optimization-profiles.json
+      domain_profiles_file: policies/domain-ecs-profiles.json

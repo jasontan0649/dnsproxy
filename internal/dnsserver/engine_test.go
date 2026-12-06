@@ -1,14 +1,18 @@
 package dnsserver
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
 	"log/slog"
 	"net"
+	"net/netip"
 	"strings"
 	"testing"
 
+	ecspolicy "github.com/jasontan0649/dnsproxy/internal/policy/ecs"
+	ednspolicy "github.com/jasontan0649/dnsproxy/internal/policy/edns"
 	"github.com/miekg/dns"
 )
 
@@ -179,5 +183,219 @@ func TestEngineHandlesNilRequest(t *testing.T) {
 	response := engine.Process(context.Background(), nil)
 	if response == nil || !response.Response || response.Rcode != dns.RcodeFormatError {
 		t.Fatalf("nil request response = %#v, want FORMERR response", response)
+	}
+}
+
+type requestPolicyFunc func(*dns.Msg, netip.Addr) error
+
+func (f requestPolicyFunc) Apply(request *dns.Msg, clientIP netip.Addr) error {
+	return f(request, clientIP)
+}
+
+func TestEngineAppliesRequestPolicyToUpstreamCopy(t *testing.T) {
+	clientIP := netip.MustParseAddr("198.51.100.123")
+	original := new(dns.Msg)
+	original.SetQuestion("example.com.", dns.TypeA)
+
+	policyCalls := 0
+	upstreamCalls := 0
+	policy := requestPolicyFunc(func(request *dns.Msg, gotIP netip.Addr) error {
+		policyCalls++
+		if gotIP != clientIP {
+			t.Fatalf("policy client IP = %s, want %s", gotIP, clientIP)
+		}
+		request.RecursionDesired = false
+		return nil
+	})
+	engine, err := NewEngine(resolverFunc(func(_ context.Context, query *dns.Msg) (*dns.Msg, error) {
+		upstreamCalls++
+		if query.RecursionDesired {
+			t.Fatal("upstream query was not modified by request policy")
+		}
+		response := new(dns.Msg)
+		response.SetReply(query)
+		return response, nil
+	}), slog.New(slog.NewTextHandler(io.Discard, nil)), policy)
+	if err != nil {
+		t.Fatalf("NewEngine() error = %v", err)
+	}
+
+	response := engine.ProcessFromClient(context.Background(), original, clientIP)
+	if response.Rcode != dns.RcodeSuccess {
+		t.Fatalf("response Rcode = %d, want NOERROR", response.Rcode)
+	}
+	if policyCalls != 1 || upstreamCalls != 1 {
+		t.Fatalf("policy/upstream calls = %d/%d, want 1/1", policyCalls, upstreamCalls)
+	}
+	if !original.RecursionDesired {
+		t.Fatal("request policy modified the caller's original DNS message")
+	}
+}
+
+func TestEngineReturnsServerFailureWhenRequestPolicyFails(t *testing.T) {
+	policy := requestPolicyFunc(func(*dns.Msg, netip.Addr) error {
+		return errors.New("policy configuration failure")
+	})
+	engine, err := NewEngine(resolverFunc(func(context.Context, *dns.Msg) (*dns.Msg, error) {
+		t.Fatal("upstream should not be called when request policy fails")
+		return nil, nil
+	}), slog.New(slog.NewTextHandler(io.Discard, nil)), policy)
+	if err != nil {
+		t.Fatalf("NewEngine() error = %v", err)
+	}
+	request := new(dns.Msg)
+	request.SetQuestion("example.com.", dns.TypeA)
+	response := engine.ProcessFromClient(context.Background(), request, netip.MustParseAddr("198.51.100.1"))
+	if response.Rcode != dns.RcodeServerFailure {
+		t.Fatalf("response Rcode = %d, want SERVFAIL", response.Rcode)
+	}
+}
+
+func TestClientIPFromRemoteAddr(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		addr net.Addr
+		want string
+	}{
+		{name: "IPv4 UDP", addr: &net.UDPAddr{IP: net.ParseIP("198.51.100.10"), Port: 53000}, want: "198.51.100.10"},
+		{name: "IPv6 TCP", addr: &net.TCPAddr{IP: net.ParseIP("2001:db8::10"), Port: 53000}, want: "2001:db8::10"},
+		{name: "nil", addr: nil, want: ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			got := clientIPFromRemoteAddr(test.addr)
+			if test.want == "" {
+				if got.IsValid() {
+					t.Fatalf("clientIPFromRemoteAddr() = %q, want invalid address", got)
+				}
+				return
+			}
+			if got.String() != test.want {
+				t.Fatalf("clientIPFromRemoteAddr() = %q, want %q", got, test.want)
+			}
+		})
+	}
+}
+
+func TestEngineInjectsECSIntoUpstreamQuery(t *testing.T) {
+	policy, err := ecspolicy.NewPolicy(
+		"default",
+		map[string]ecspolicy.Profile{"default": {OptimizationProfile: "balanced", SourceScope: 0}},
+		map[string]ecspolicy.OptimizationProfile{"balanced": {IPv4Prefix: 24, IPv6Prefix: 64}},
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("NewPolicy() error = %v", err)
+	}
+
+	clientIP := netip.MustParseAddr("198.51.100.123")
+	upstreamCalls := 0
+	engine, err := NewEngine(resolverFunc(func(_ context.Context, query *dns.Msg) (*dns.Msg, error) {
+		upstreamCalls++
+		opt := query.IsEdns0()
+		if opt == nil {
+			t.Fatal("upstream query has no EDNS OPT record")
+		}
+		var subnet *dns.EDNS0_SUBNET
+		for _, option := range opt.Option {
+			if candidate, ok := option.(*dns.EDNS0_SUBNET); ok {
+				subnet = candidate
+			}
+		}
+		if subnet == nil {
+			t.Fatal("upstream query has no ECS option")
+		}
+		if subnet.Family != 1 || subnet.SourceNetmask != 24 || subnet.SourceScope != 0 {
+			t.Fatalf("ECS fields = family %d, source %d, scope %d; want 1, 24, 0", subnet.Family, subnet.SourceNetmask, subnet.SourceScope)
+		}
+		if !subnet.Address.Equal(net.ParseIP("198.51.100.0").To4()) {
+			t.Fatalf("ECS address = %v, want 198.51.100.0", subnet.Address)
+		}
+		response := new(dns.Msg)
+		response.SetReply(query)
+		return response, nil
+	}), slog.New(slog.NewTextHandler(io.Discard, nil)), policy)
+	if err != nil {
+		t.Fatalf("NewEngine() error = %v", err)
+	}
+
+	request := new(dns.Msg)
+	request.SetQuestion("example.com.", dns.TypeA)
+	response := engine.ProcessFromClient(context.Background(), request, clientIP)
+	if response.Rcode != dns.RcodeSuccess {
+		t.Fatalf("response Rcode = %d, want NOERROR", response.Rcode)
+	}
+	if upstreamCalls != 1 {
+		t.Fatalf("upstream calls = %d, want 1", upstreamCalls)
+	}
+	if request.IsEdns0() != nil {
+		t.Fatal("ECS policy unexpectedly modified the original client request")
+	}
+}
+
+func TestEngineLogsActualForwardedECSInRequestMode(t *testing.T) {
+	var logOutput bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logOutput, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	ecsPolicy, err := ecspolicy.NewPolicyWithOptions(
+		"default",
+		map[string]ecspolicy.Profile{"default": {OptimizationProfile: "balanced", SourceScope: 0}},
+		map[string]ecspolicy.OptimizationProfile{"balanced": {IPv4Prefix: 24, IPv6Prefix: 64}},
+		nil,
+		ecspolicy.PolicyOptions{
+			ClientSubnetMode:   ecspolicy.ModeRequest,
+			TrustedClientCIDRs: []string{"127.0.0.1/32"},
+		},
+	)
+	if err != nil {
+		t.Fatalf("NewPolicyWithOptions() error = %v", err)
+	}
+	ednsPolicy, err := ednspolicy.NewPolicy(true, 1232, false)
+	if err != nil {
+		t.Fatalf("New EDNS policy: %v", err)
+	}
+
+	engine, err := NewEngine(resolverFunc(func(_ context.Context, query *dns.Msg) (*dns.Msg, error) {
+		opt := query.IsEdns0()
+		if opt == nil || opt.UDPSize() != 1232 {
+			t.Fatalf("upstream EDNS OPT = %#v, want UDP size 1232", opt)
+		}
+		var found bool
+		for _, option := range opt.Option {
+			if subnet, ok := option.(*dns.EDNS0_SUBNET); ok {
+				found = true
+				if subnet.Family != 1 || subnet.SourceNetmask != 32 || subnet.Address.String() != "1.2.3.4" {
+					t.Fatalf("upstream ECS = %s/%d family %d, want 1.2.3.4/32 family 1", subnet.Address, subnet.SourceNetmask, subnet.Family)
+				}
+			}
+		}
+		if !found {
+			t.Fatal("upstream request has no ECS option")
+		}
+		response := new(dns.Msg)
+		response.SetReply(query)
+		return response, nil
+	}), logger, ednsPolicy, ecsPolicy)
+	if err != nil {
+		t.Fatalf("NewEngine() error = %v", err)
+	}
+
+	request := new(dns.Msg)
+	request.SetQuestion("google.com.", dns.TypeA)
+	opt := &dns.OPT{Hdr: dns.RR_Header{Name: ".", Rrtype: dns.TypeOPT}}
+	opt.Option = append(opt.Option, &dns.EDNS0_SUBNET{
+		Code:          dns.EDNS0SUBNET,
+		Family:        1,
+		SourceNetmask: 32,
+		SourceScope:   0,
+		Address:       net.ParseIP("1.2.3.4").To4(),
+	})
+	request.Extra = append(request.Extra, opt)
+
+	response := engine.ProcessFromClient(context.Background(), request, netip.MustParseAddr("127.0.0.1"))
+	if response.Rcode != dns.RcodeSuccess {
+		t.Fatalf("response Rcode = %d, want NOERROR", response.Rcode)
+	}
+	if !strings.Contains(logOutput.String(), "subnet=1.2.3.4") {
+		t.Fatalf("debug logs do not show forwarded ECS subnet: %s", logOutput.String())
 	}
 }

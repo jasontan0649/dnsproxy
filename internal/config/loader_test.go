@@ -35,6 +35,18 @@ func TestLoadAppliesDefaults(t *testing.T) {
 	if cfg.DNS.Upstream.URL != "https://dns.google/dns-query" || cfg.DNS.Upstream.Timeout != "5s" {
 		t.Errorf("DNS upstream defaults = (%q, %q), want Google DoH and 5s", cfg.DNS.Upstream.URL, cfg.DNS.Upstream.Timeout)
 	}
+	if cfg.DNS.Policies.ECS.Enabled {
+		t.Error("ECS should be disabled by default")
+	}
+	if cfg.DNS.Policies.ECS.ClientSubnetMode != "peer" {
+		t.Errorf("ECS client subnet mode default = %q, want peer", cfg.DNS.Policies.ECS.ClientSubnetMode)
+	}
+	if cfg.DNS.Policies.EDNS.Enabled || cfg.DNS.Policies.EDNS.UDPPayloadSize != 1232 {
+		t.Errorf("EDNS defaults = %+v, want disabled with payload size 1232", cfg.DNS.Policies.EDNS)
+	}
+	if cfg.DNS.Policies.ECS.DefaultProfile != "default" || cfg.DNS.Policies.ECS.ProfilesFile == "" {
+		t.Errorf("ECS defaults = %+v, want default profile and policy file paths", cfg.DNS.Policies.ECS)
+	}
 }
 
 func TestLoadRejectsUnknownField(t *testing.T) {
@@ -89,5 +101,87 @@ func TestLoadRejectsInvalidDNSUpstreamTimeout(t *testing.T) {
 	path := writeConfig(t, "dns:\n  upstream:\n    timeout: never\n")
 	if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "dns.upstream.timeout") {
 		t.Fatalf("Load() error = %v, want timeout validation error", err)
+	}
+}
+
+func TestLoadRejectsEnabledECSWithoutPolicyPaths(t *testing.T) {
+	path := writeConfig(t, `dns:
+  policies:
+    ecs:
+      enabled: true
+      default_profile: default
+      profiles_file: ""
+      optimization_profiles_file: ""
+      domain_profiles_file: ""
+`)
+	if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "dns.policies.ecs.profiles_file") {
+		t.Fatalf("Load() error = %v, want ECS profiles_file validation error", err)
+	}
+}
+
+func TestLoadAcceptsEDNSAndTrustedRequestECS(t *testing.T) {
+	path := writeConfig(t, `dns:
+  policies:
+    edns:
+      enabled: true
+      udp_payload_size: 1232
+      dnssec_ok: false
+    ecs:
+      enabled: true
+      client_subnet_mode: request
+      trusted_client_cidrs:
+        - "127.0.0.1/32"
+        - "::1/128"
+      default_profile: default
+      profiles_file: policies/ecs-profiles.json
+      optimization_profiles_file: policies/ecs-optimization-profiles.json
+      domain_profiles_file: policies/domain-ecs-profiles.json
+`)
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if !cfg.DNS.Policies.EDNS.Enabled || cfg.DNS.Policies.EDNS.UDPPayloadSize != 1232 || cfg.DNS.Policies.EDNS.DNSSECOK {
+		t.Fatalf("EDNS configuration = %+v, want enabled/1232/DO=false", cfg.DNS.Policies.EDNS)
+	}
+	if cfg.DNS.Policies.ECS.ClientSubnetMode != "request" || len(cfg.DNS.Policies.ECS.TrustedClientCIDRs) != 2 {
+		t.Fatalf("ECS request mode configuration = %+v", cfg.DNS.Policies.ECS)
+	}
+}
+
+func TestLoadRejectsRequestModeWithoutTrustedCIDRs(t *testing.T) {
+	path := writeConfig(t, `dns:
+  policies:
+    ecs:
+      enabled: true
+      client_subnet_mode: request
+`)
+	if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "trusted_client_cidrs") {
+		t.Fatalf("Load() error = %v, want trusted_client_cidrs validation error", err)
+	}
+}
+
+func TestLoadRejectsInvalidTrustedClientCIDR(t *testing.T) {
+	path := writeConfig(t, `dns:
+  policies:
+    ecs:
+      trusted_client_cidrs:
+        - "not-a-cidr"
+`)
+	if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "trusted_client_cidrs[0]") {
+		t.Fatalf("Load() error = %v, want trusted CIDR validation error", err)
+	}
+}
+
+func TestLoadRejectsInvalidEDNSPayloadSize(t *testing.T) {
+	path := writeConfig(t, `dns:
+  policies:
+    edns:
+      enabled: true
+      udp_payload_size: 5000
+`)
+	if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "udp_payload_size") {
+		t.Fatalf("Load() error = %v, want EDNS UDP payload validation error", err)
 	}
 }

@@ -1,0 +1,16 @@
+{
+  "profiles": {
+    "default": {
+      "optimization_profile": "balanced",
+      "source_scope": 0
+    },
+    "regional": {
+      "optimization_profile": "regional",
+      "source_scope": 0
+    },
+    "precise": {
+      "optimization_profile": "precise",
+      "source_scope": 0
+    }
+  }
+}
