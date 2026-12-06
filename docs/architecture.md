@@ -1,10 +1,10 @@
-# DNS Proxy 2.0 — Architecture through Phase 6
+# DNS Proxy 2.0 — Architecture through Phase 7
 
 ## Architectural overview
 
 DNS Proxy 2.0 uses a small, explicit composition root. `cmd/dnsproxy` parses command-line options, selects platform defaults, loads configuration, constructs the logger and resolver, creates the DNS engine and listeners, injects the long-running DNS service into `internal/app`, and installs the platform-appropriate shutdown signal context.
 
-Phase 2 adds inbound UDP/TCP DNS service and outbound Google DoH resolution. Phase 3 adds ECS as an independent request policy. The same handler and engine are shared by UDP and TCP; the transport does not determine query-policy behaviour.
+Phase 2 adds inbound UDP/TCP DNS service and outbound Google DoH resolution. Phase 3 adds ECS as an independent request policy. Phase 7 adds optional inbound DoT. UDP, TCP, and DoT share the same handler and engine; transport selection does not change DNS policy behaviour. The outbound resolver remains Google DoH.
 
 ## Package responsibilities
 
@@ -15,7 +15,7 @@ Phase 2 adds inbound UDP/TCP DNS service and outbound Google DoH resolution. Pha
 | `internal/config` | YAML decoding, defaults, strict validation | Start listeners or resolve DNS |
 | `internal/platform` | OS-specific default paths and process signals | Contain DNS processing |
 | `internal/logging` | Construct configured `slog` logger | Own a package-global logger |
-| `internal/dnsserver` | UDP/TCP lifecycle, request validation, DNS engine and request-policy orchestration | Know DoH HTTP details or contain policy-specific logic |
+| `internal/dnsserver` | UDP/TCP/DoT lifecycle, request validation, DNS engine and request-policy orchestration | Know DoH HTTP details or contain policy-specific logic |
 | `internal/policy/edns` | Ensure one EDNS(0) OPT record and apply configured UDP payload size and DNSSEC OK bit | Select or rewrite ECS subnets |
 | `internal/policy/ecs` | Load and validate ECS profiles; derive peer ECS or accept ECS from trusted request clients; strip ECS when disabled | Own DNS listeners or perform upstream resolution |
 | `internal/policy/override` | Load and validate exact-domain IPv4 mappings; locally answer matching A queries | Modify AAAA responses, own storage lifecycle, or perform upstream resolution |
@@ -36,7 +36,7 @@ cmd/dnsproxy (composition root)
   |-- dnsserver.Engine ---------------------------|
   |       ^
   |       | implements dns.Handler
-  |-- dnsserver.Server (UDP + TCP)
+  |-- dnsserver.Server (UDP + TCP + optional DoT)
   |
   `-- app.Application (owns service lifecycle)
 ```
@@ -44,10 +44,10 @@ cmd/dnsproxy (composition root)
 Request path:
 
 ```text
-Client (UDP or TCP)
+Client (UDP, TCP, or DoT)
       |
       v
-miekg/dns listener
+miekg/dns listener (DoT wraps the TCP listener in TLS)
       |
       v
 DNS Engine
@@ -112,9 +112,9 @@ The miekg/dns server also rejects malformed DNS wire messages before the engine 
 
 ## Inbound listener lifecycle
 
-The DNS service binds both UDP and TCP sockets before announcing readiness. If either bind fails, startup fails and the other socket is closed. Both listener servers then run concurrently. Context cancellation invokes `ShutdownContext` on both transports with a bounded shutdown deadline. If either listener exits unexpectedly, the other is shut down and the application reports an error.
+The DNS service binds UDP and TCP sockets, plus the optional DoT TCP/TLS socket, before announcing readiness. If any configured bind fails, startup fails and previously opened sockets are closed. All listener servers run concurrently with the same DNS handler. Context cancellation invokes `ShutdownContext` on every configured transport with a bounded shutdown deadline. If any listener exits unexpectedly, the others are shut down and the application reports an error.
 
-The default addresses are `127.0.0.1:5353` for UDP and TCP. This avoids privileged ports and prevents accidental public exposure during desktop development. A future deployment configuration may choose a different bind address, but the current Phase 2 service does not yet provide client ACLs or rate limiting; do not expose it publicly until those controls are implemented and reviewed.
+The default UDP/TCP addresses are `127.0.0.1:5353`. DoT is disabled by default; its development address is `127.0.0.1:8853`. DoT uses a TLS listener around a TCP socket and requires a configured certificate/key pair. The server enforces TLS 1.2 or newer. The certificate and key are loaded by the composition root; certificate issuance and renewal are intentionally external responsibilities. The defaults avoid privileged ports and prevent accidental public exposure during desktop development. A production deployment can configure TCP 853, but the current service does not yet provide client ACLs or rate limiting; do not expose it publicly until those controls are implemented and reviewed.
 
 ## Upstream DoH design
 
@@ -143,6 +143,11 @@ dns:
   upstream:
     url: "https://dns.google/dns-query"
     timeout: 5s
+  dot:
+    enabled: false
+    listen: "127.0.0.1:8853"
+    certificate_file: tls/server.crt
+    private_key_file: tls/server.key
   policies:
     edns:
       enabled: false
@@ -170,7 +175,7 @@ dns:
       domains_file: policies/cloudflare-preferred-domains.json
 ```
 
-`dns.listen.udp` and `dns.listen.tcp` are independent host:port addresses. The upstream URL must be HTTPS; the timeout is a positive Go duration string. Unknown YAML fields are rejected so configuration cannot silently claim to enable a feature that has not been implemented.
+`dns.listen.udp` and `dns.listen.tcp` are independent host:port addresses. Optional `dns.dot` configuration provides a separate TLS listener, certificate file, and private-key file. Certificate paths are resolved relative to the active YAML file. The upstream URL must be HTTPS; the timeout is a positive Go duration string. Unknown YAML fields are rejected so configuration cannot silently claim to enable a feature that has not been implemented.
 
 ## Filesystem strategy
 
@@ -187,14 +192,14 @@ Only the platform package knows OS-specific defaults. Runtime code never infers 
 
 1. Parse `--config`, `--check-config`, and `--version`.
 2. Resolve and load exactly one YAML document; apply defaults, reject unknown keys, and validate.
-3. Resolve the data directory using platform defaults or a path relative to the config file.
-4. Construct the `slog` logger.
-5. Construct the configured upstream DoH resolver.
-6. Construct the configured EDNS/ECS request policies and load enabled JSON policy files (domain overrides and IPv6 filtering) relative to the active YAML file.
+3. If DoT is enabled, resolve certificate/key paths relative to the YAML file, load the PEM pair, and construct a TLS configuration with a TLS 1.2 minimum.
+4. Resolve the data directory using platform defaults or a path relative to the config file.
+5. Construct the `slog` logger and configured upstream DoH resolver.
+6. Construct the configured EDNS/ECS request policies and load enabled JSON policy files (domain overrides, IPv6 filtering, and Cloudflare preferred-IP data) relative to the active YAML file.
 7. Construct the DNS engine with local response policies, post-upstream response processors, request policies, the resolver interface, and logger.
-8. Construct the UDP/TCP server with the engine as its `dns.Handler`.
+8. Construct the UDP/TCP/optional DoT server with the engine as its shared `dns.Handler`.
 9. Inject the DNS server into `app.Application` as a long-running service.
-10. Run under an OS-aware signal context; cancellation shuts down both listeners.
+10. Run under an OS-aware signal context; cancellation shuts down every configured listener.
 
 No package-level mutable application state or hidden `init()` service initialization is used.
 
@@ -207,12 +212,12 @@ No package-level mutable application state or hidden `init()` service initializa
 - IPv6 filtering tests verify IPv4/IPv6 CIDR validation, allowed and blocked AAAA answers, CNAME exact/suffix matching, supporting A lookup for IPv4/CNAME rules, use of local A overrides, propagation of prepared EDNS settings, fail-closed supporting lookup errors, and that ordinary A queries are untouched.
 - Cloudflare preferred-IP tests verify strict candidate/range/domain loading, Cloudflare range membership, rendezvous hashing determinism and distribution, exact-domain allowlisting, replacement of only Cloudflare A answers, non-Cloudflare/AAAA/unrelated record preservation, TTL handling, duplicate replacement deduplication, no answer manufacture, and reuse by the internal supporting-A hook.
 - DoH tests use `httptest` to verify RFC 8484 POST headers and wire payload, HTTP status handling, content type, malformed/oversized body, and response identity.
-- DNS server integration tests bind a loopback ephemeral port and issue actual UDP and TCP DNS queries before checking graceful cancellation.
+- DNS server integration tests bind loopback ephemeral ports, issue actual UDP, TCP, and TLS-authenticated DoT DNS queries, and then verify graceful cancellation. DoT configuration tests cover disabled defaults, required certificate/key paths, certificate-pair loading, mismatched keys, and TLS 1.2 minimum enforcement.
 - The GitHub Actions matrix runs native tests on Windows and Linux, and cross-builds Windows AMD64, Linux AMD64, and Linux ARM64.
 
 ## Deferred scope
 
-Domain overrides are exact-match IPv4 A-record rules loaded at startup; wildcard matching, hot reload, runtime editing, and atomic admin updates remain deferred to the administration phase. IPv6 filtering rules are also loaded at startup; hot reload remains deferred. Inbound DoT, administration APIs, client ACLs, rate limiting, systemd integration, and production deployment are still deferred.
+Domain overrides are exact-match IPv4 A-record rules loaded at startup; wildcard matching, hot reload, runtime editing, and atomic admin updates remain deferred to the administration phase. IPv6 filtering rules are also loaded at startup; hot reload remains deferred. Administration APIs, client ACLs, rate limiting, systemd integration, and production deployment remain deferred.
 
 
 ## Cloudflare preferred IPv4 policy

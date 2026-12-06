@@ -55,6 +55,28 @@ func Validate(cfg Config) error {
 		return fmt.Errorf("dns.upstream.timeout must be a positive Go duration such as 5s or 1500ms")
 	}
 
+	dot := cfg.DNS.DoT
+	for field, value := range map[string]string{
+		"listen":           dot.ListenAddress,
+		"certificate_file": dot.CertificateFile,
+		"private_key_file": dot.PrivateKeyFile,
+	} {
+		if strings.ContainsRune(value, '\x00') {
+			return fmt.Errorf("dns.dot.%s contains a NUL character", field)
+		}
+	}
+	if dot.Enabled {
+		if err := validateListenAddress("dns.dot.listen", dot.ListenAddress); err != nil {
+			return err
+		}
+		if strings.TrimSpace(dot.CertificateFile) == "" {
+			return fmt.Errorf("dns.dot.certificate_file cannot be empty when DoT is enabled")
+		}
+		if strings.TrimSpace(dot.PrivateKeyFile) == "" {
+			return fmt.Errorf("dns.dot.private_key_file cannot be empty when DoT is enabled")
+		}
+	}
+
 	if cfg.DNS.Policies.EDNS.Enabled {
 		payloadSize := cfg.DNS.Policies.EDNS.UDPPayloadSize
 		if payloadSize < 512 || payloadSize > 4096 {

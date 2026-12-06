@@ -49,6 +49,93 @@ func TestLoadAppliesDefaults(t *testing.T) {
 	}
 }
 
+func TestLoadAppliesDoTDefaults(t *testing.T) {
+	path := writeConfig(t, "app:\n  name: Test Proxy\n")
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	dot := cfg.DNS.DoT
+	if dot.Enabled {
+		t.Fatal("DoT should be disabled by default")
+	}
+	if dot.ListenAddress != "127.0.0.1:8853" {
+		t.Errorf("DoT listen default = %q, want 127.0.0.1:8853", dot.ListenAddress)
+	}
+	if dot.CertificateFile == "" || dot.PrivateKeyFile == "" {
+		t.Fatalf("DoT certificate defaults must be populated: %+v", dot)
+	}
+}
+
+func TestLoadAcceptsEnabledDoT(t *testing.T) {
+	path := writeConfig(t, `dns:
+  dot:
+    enabled: true
+    listen: "127.0.0.1:8853"
+    certificate_file: ../.local-data/tls/server.crt
+    private_key_file: ../.local-data/tls/server.key
+`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if !cfg.DNS.DoT.Enabled || cfg.DNS.DoT.ListenAddress != "127.0.0.1:8853" {
+		t.Fatalf("DoT configuration = %+v", cfg.DNS.DoT)
+	}
+}
+
+func TestLoadRejectsEnabledDoTMissingCertificateOrKey(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+		field   string
+	}{
+		{
+			name: "missing certificate",
+			content: `dns:
+  dot:
+    enabled: true
+    listen: "127.0.0.1:8853"
+    certificate_file: ""
+    private_key_file: tls/server.key
+`,
+			field: "certificate_file",
+		},
+		{
+			name: "missing private key",
+			content: `dns:
+  dot:
+    enabled: true
+    listen: "127.0.0.1:8853"
+    certificate_file: tls/server.crt
+    private_key_file: ""
+`,
+			field: "private_key_file",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			path := writeConfig(t, test.content)
+			if _, err := Load(path); err == nil || !strings.Contains(err.Error(), test.field) {
+				t.Fatalf("Load() error = %v, want %s validation error", err, test.field)
+			}
+		})
+	}
+}
+
+func TestLoadRejectsInvalidDoTListenAddress(t *testing.T) {
+	path := writeConfig(t, `dns:
+  dot:
+    enabled: true
+    listen: "127.0.0.1"
+    certificate_file: tls/server.crt
+    private_key_file: tls/server.key
+`)
+	if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "dns.dot.listen") {
+		t.Fatalf("Load() error = %v, want DoT listen address validation error", err)
+	}
+}
+
 func TestLoadRejectsUnknownField(t *testing.T) {
 	path := writeConfig(t, "app:\n  name: Test Proxy\n  nam: misspelled\n")
 

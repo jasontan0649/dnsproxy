@@ -1,6 +1,6 @@
 # DNS Proxy 2.0
 
-A modular, cross-platform Go DNS proxy. The repository implements the clean foundation, core UDP/TCP DNS resolution, EDNS(0), ECS, exact-domain IPv4 overrides, and optional IPv4/IPv6/CNAME filtering for AAAA responses, and optional Cloudflare preferred IPv4 selection.
+A modular, cross-platform Go DNS proxy. The repository implements the clean foundation, core UDP/TCP DNS resolution, optional inbound DNS over TLS (DoT), Google DoH upstream resolution, EDNS(0), ECS, exact-domain IPv4 overrides, IPv4/IPv6/CNAME filtering for AAAA responses, and optional Cloudflare preferred IPv4 selection.
 
 ## Requirements
 
@@ -50,7 +50,7 @@ Build Linux AMD64 and ARM64 binaries:
 
 ## Phase 2 DNS behaviour
 
-- Inbound DNS over UDP and TCP is enabled.
+- Inbound DNS over UDP and TCP is enabled. Optional inbound DNS over TLS (DoT) is also available on a separately configured listener; see Phase 7 below.
 - The default listeners are `127.0.0.1:5353` for both protocols. This is intentional: the application is not yet protected by access controls or rate limiting, so do not bind it to a public interface during development.
 - Only IN-class A and AAAA questions are processed. Other query types/classes receive `NOTIMP`; malformed requests receive `FORMERR`.
 - Upstream requests use Google Public DNS at `https://dns.google/dns-query` with RFC 8484 binary DNS messages over HTTPS POST.
@@ -245,7 +245,7 @@ The filter runs only for IN-class AAAA queries after a valid upstream AAAA respo
 
 ## Not implemented yet
 
-Inbound DoT, policy hot reload, an administration interface, ACLs, and rate limiting remain planned. VPS deployment is intentionally deferred until the application is complete.
+Policy hot reload, an administration interface, client ACLs, and rate limiting remain planned. VPS deployment is intentionally deferred until the application is complete. DoT is implemented as an optional inbound transport, but public exposure should wait until client ACLs and rate limiting are implemented and reviewed.
 
 ## Configuration scope
 
@@ -332,3 +332,79 @@ out of scope.
 The policy is disabled by default. Enable it only after adding addresses you
 have tested from the intended ISP/network. Keep `all_domains: false` and use a
 small exact-domain allowlist while validating it.
+
+
+## Phase 7 — DNS over TLS (DoT)
+
+Phase 7 adds an optional inbound DNS-over-TLS listener. DoT and the existing
+UDP/TCP listeners share the same DNS engine and policies. The upstream resolver
+remains Google DoH; inbound DoT and outbound DoH are separate transports.
+
+DoT is disabled by default and binds to loopback on an unprivileged development
+port when enabled. Configure it under `dns.dot`:
+
+```yaml
+dns:
+  dot:
+    enabled: true
+    listen: "127.0.0.1:8853"
+    certificate_file: tls/server.crt
+    private_key_file: tls/server.key
+```
+
+Certificate and private-key paths are resolved relative to the active YAML file.
+The application loads and validates the PEM certificate/key pair at startup and
+when `--check-config` is used. The listener enforces TLS 1.2 or newer. DNS Proxy
+does not issue, renew, or download certificates. Use an externally managed
+certificate in production (for example, a Certbot-managed certificate on
+Linux), and ensure the service account can read the private key. Never commit
+private keys or production certificates to source control.
+
+For local Windows development, the repository includes a development-only
+self-signed certificate generator:
+
+```powershell
+go run .\scripts\generate-dev-dot-cert.go
+```
+
+It writes a short-lived certificate and private key under `.local-data\tls\`,
+which is ignored by Git. In `configs/config.local.yaml`, point `certificate_file`
+and `private_key_file` to `../.local-data/tls/server.crt` and
+`../.local-data/tls/server.key`, then set `enabled: true`. The helper certificate
+is only for localhost testing and must not be used in production.
+
+To let Doggo verify the local self-signed certificate on Windows, import the
+certificate into the current user's trusted root store. Capture its thumbprint
+so you can remove exactly this development certificate after testing:
+
+```powershell
+$dotCert = Import-Certificate -FilePath .\.local-data\tls\server.crt -CertStoreLocation Cert:\CurrentUser\Root
+$dotThumbprint = $dotCert.Thumbprint
+```
+
+Start DNS Proxy, then query the DoT listener from another terminal (the
+certificate contains `localhost` and loopback IP subject alternative names):
+
+```powershell
+doggo A example.com @tls://127.0.0.1:8853 --tls-hostname=localhost --timeout=10s --time
+doggo AAAA example.com @tls://127.0.0.1:8853 --tls-hostname=localhost --timeout=10s --time
+```
+
+After local testing, remove the exact development certificate imported above:
+
+```powershell
+Remove-Item "Cert:\CurrentUser\Root\$dotThumbprint"
+```
+Do not disable certificate verification as a production workaround.
+
+The conventional public DoT port is TCP 853. It can be configured explicitly
+(for example, `0.0.0.0:853`) when deployment is ready. On Linux, a non-root
+service needs an appropriate capability or service-manager socket/port setup
+to bind a privileged port. The default remains loopback-only because client
+ACLs and rate limiting are not implemented yet; do not expose the recursive
+resolver publicly until access controls are implemented and reviewed.
+
+UDP, TCP, and DoT listeners are all bound before startup is reported. Context
+cancellation shuts down every configured listener using the same bounded
+shutdown deadline. DoT uses the same DNS handler, response policies, and Google
+DoH resolver as the other inbound transports.

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
@@ -81,6 +82,21 @@ func run(args []string, stdout, stderr io.Writer) error {
 	cfg, err := config.Load(absoluteConfigPath)
 	if err != nil {
 		return err
+	}
+
+	var dotTLSConfig *tls.Config
+	dotSettings := cfg.DNS.DoT
+	if dotSettings.Enabled {
+		certificatePath := resolveConfigRelativePath(absoluteConfigPath, dotSettings.CertificateFile)
+		privateKeyPath := resolveConfigRelativePath(absoluteConfigPath, dotSettings.PrivateKeyFile)
+		certificate, loadErr := tls.LoadX509KeyPair(certificatePath, privateKeyPath)
+		if loadErr != nil {
+			return fmt.Errorf("load DoT certificate/key pair (%q, %q): %w", certificatePath, privateKeyPath, loadErr)
+		}
+		dotTLSConfig = &tls.Config{
+			Certificates: []tls.Certificate{certificate},
+			MinVersion:   tls.VersionTLS12,
+		}
 	}
 
 	var ecsRequestPolicy *ecspolicy.Policy
@@ -248,14 +264,29 @@ func run(args []string, stdout, stderr io.Writer) error {
 		logger.Info("IPv6 filtering policy disabled")
 	}
 
+	if dotSettings.Enabled {
+		logger.Info("DNS over TLS enabled",
+			"listen", dotSettings.ListenAddress,
+			"certificate_file", resolveConfigRelativePath(absoluteConfigPath, dotSettings.CertificateFile),
+			"minimum_tls_version", "1.2",
+		)
+	} else {
+		logger.Info("DNS over TLS disabled")
+	}
+
 	engine, err := dnsserver.NewEngineWithPipeline(upstream, logger, responsePolicies, responseProcessors, requestPolicies...)
 	if err != nil {
 		return fmt.Errorf("initialise DNS engine: %w", err)
 	}
-	dnsService, err := dnsserver.NewServer(dnsserver.ServerConfig{
+	dnsServerConfig := dnsserver.ServerConfig{
 		UDPAddress: cfg.DNS.Listen.UDP,
 		TCPAddress: cfg.DNS.Listen.TCP,
-	}, engine, logger)
+	}
+	if dotSettings.Enabled {
+		dnsServerConfig.DotAddress = dotSettings.ListenAddress
+		dnsServerConfig.DoTTLSConfig = dotTLSConfig
+	}
+	dnsService, err := dnsserver.NewServer(dnsServerConfig, engine, logger)
 	if err != nil {
 		return fmt.Errorf("initialise DNS server: %w", err)
 	}

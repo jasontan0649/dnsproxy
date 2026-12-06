@@ -28,7 +28,17 @@ type PathsConfig struct {
 type DNSConfig struct {
 	Listen   DNSListenConfig   `yaml:"listen"`
 	Upstream DNSUpstreamConfig `yaml:"upstream"`
+	DoT      DNSDoTConfig      `yaml:"dot"`
 	Policies DNSPoliciesConfig `yaml:"policies"`
+}
+
+// DNSDoTConfig controls the optional inbound DNS over TLS listener. Certificate
+// issuance and renewal are intentionally handled outside DNS Proxy.
+type DNSDoTConfig struct {
+	Enabled         bool   `yaml:"enabled"`
+	ListenAddress   string `yaml:"listen"`
+	CertificateFile string `yaml:"certificate_file"`
+	PrivateKeyFile  string `yaml:"private_key_file"`
 }
 
 type DNSPoliciesConfig struct {
@@ -111,6 +121,12 @@ func Default() Config {
 			Upstream: DNSUpstreamConfig{
 				URL:     "https://dns.google/dns-query",
 				Timeout: "5s",
+			},
+			DoT: DNSDoTConfig{
+				Enabled:         false,
+				ListenAddress:   "127.0.0.1:8853",
+				CertificateFile: "tls/server.crt",
+				PrivateKeyFile:  "tls/server.key",
 			},
 			Policies: DNSPoliciesConfig{
 				EDNS: EDNSConfig{
