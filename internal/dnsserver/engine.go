@@ -22,18 +22,38 @@ type RequestPolicy interface {
 	Apply(request *dns.Msg, clientIP netip.Addr) error
 }
 
+// ResponsePolicy may answer a validated DNS query locally. A policy returns
+// matched=false when the request should continue through the normal upstream
+// resolution path.
+type ResponsePolicy interface {
+	Resolve(request *dns.Msg) (*dns.Msg, bool, error)
+}
+
 type Engine struct {
-	upstream        resolver.Resolver
-	logger          *slog.Logger
-	requestPolicies []RequestPolicy
+	upstream         resolver.Resolver
+	logger           *slog.Logger
+	responsePolicies []ResponsePolicy
+	requestPolicies  []RequestPolicy
 }
 
 func NewEngine(upstream resolver.Resolver, logger *slog.Logger, requestPolicies ...RequestPolicy) (*Engine, error) {
+	return NewEngineWithPolicies(upstream, logger, nil, requestPolicies...)
+}
+
+// NewEngineWithPolicies constructs the DNS engine with local response
+// policies and upstream request policies. Local response policies are checked
+// first and can short-circuit upstream resolution.
+func NewEngineWithPolicies(upstream resolver.Resolver, logger *slog.Logger, responsePolicies []ResponsePolicy, requestPolicies ...RequestPolicy) (*Engine, error) {
 	if upstream == nil {
 		return nil, fmt.Errorf("upstream resolver cannot be nil")
 	}
 	if logger == nil {
 		return nil, fmt.Errorf("logger cannot be nil")
+	}
+	for index, responsePolicy := range responsePolicies {
+		if responsePolicy == nil {
+			return nil, fmt.Errorf("DNS response policy at index %d cannot be nil", index)
+		}
 	}
 	for index, requestPolicy := range requestPolicies {
 		if requestPolicy == nil {
@@ -41,9 +61,10 @@ func NewEngine(upstream resolver.Resolver, logger *slog.Logger, requestPolicies 
 		}
 	}
 	return &Engine{
-		upstream:        upstream,
-		logger:          logger,
-		requestPolicies: append([]RequestPolicy(nil), requestPolicies...),
+		upstream:         upstream,
+		logger:           logger,
+		responsePolicies: append([]ResponsePolicy(nil), responsePolicies...),
+		requestPolicies:  append([]RequestPolicy(nil), requestPolicies...),
 	}, nil
 }
 
@@ -81,6 +102,35 @@ func (e *Engine) ProcessFromClient(ctx context.Context, request *dns.Msg, client
 	}
 	if question.Qtype != dns.TypeA && question.Qtype != dns.TypeAAAA {
 		return errorResponse(request, dns.RcodeNotImplemented)
+	}
+
+	// Local response policies (such as domain overrides) run before request
+	// policies and upstream resolution. This avoids sending locally answered
+	// queries to upstream resolvers or attaching unnecessary ECS options.
+	for index, responsePolicy := range e.responsePolicies {
+		localResponse, matched, err := responsePolicy.Resolve(request)
+		if err != nil {
+			e.logger.Error("DNS response policy failed",
+				"policy_index", index,
+				"name", question.Name,
+				"qtype", dns.TypeToString[question.Qtype],
+				"error", err,
+			)
+			return errorResponse(request, dns.RcodeServerFailure)
+		}
+		if !matched {
+			continue
+		}
+		if err := validateUpstreamResponse(request, localResponse); err != nil {
+			e.logger.Error("DNS response policy returned an invalid response",
+				"policy_index", index,
+				"name", question.Name,
+				"qtype", dns.TypeToString[question.Qtype],
+				"error", err,
+			)
+			return errorResponse(request, dns.RcodeServerFailure)
+		}
+		return localResponse
 	}
 
 	upstreamRequest := request.Copy()

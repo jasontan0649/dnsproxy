@@ -18,6 +18,7 @@ Phase 2 adds inbound UDP/TCP DNS service and outbound Google DoH resolution. Pha
 | `internal/dnsserver` | UDP/TCP lifecycle, request validation, DNS engine and request-policy orchestration | Know DoH HTTP details or contain policy-specific logic |
 | `internal/policy/edns` | Ensure one EDNS(0) OPT record and apply configured UDP payload size and DNSSEC OK bit | Select or rewrite ECS subnets |
 | `internal/policy/ecs` | Load and validate ECS profiles; derive peer ECS or accept ECS from trusted request clients; strip ECS when disabled | Own DNS listeners or perform upstream resolution |
+| `internal/policy/override` | Load and validate exact-domain IPv4 mappings; locally answer matching A queries | Modify AAAA responses, own storage lifecycle, or perform upstream resolution |
 | `internal/resolver` | Narrow upstream resolver interface | Apply response policies |
 | `internal/resolver/doh` | RFC 8484 HTTP transport to Google Public DNS | Decide which client requests should be accepted |
 
@@ -52,6 +53,11 @@ DNS Engine
   - require exactly one fully-qualified question
   - require class IN
   - accept only A and AAAA
+      |
+      v
+Local response policies
+  - exact-domain A-record overrides short-circuit upstream resolution
+  - AAAA queries never receive A override records
       |
       v
 EDNS request policy (when enabled)
@@ -137,6 +143,9 @@ dns:
       profiles_file: policies/ecs-profiles.json
       optimization_profiles_file: policies/ecs-optimization-profiles.json
       domain_profiles_file: policies/domain-ecs-profiles.json
+    overrides:
+      enabled: false
+      file: policies/overrides.json
 ```
 
 `dns.listen.udp` and `dns.listen.tcp` are independent host:port addresses. The upstream URL must be HTTPS; the timeout is a positive Go duration string. Unknown YAML fields are rejected so configuration cannot silently claim to enable a feature that has not been implemented.
@@ -172,10 +181,11 @@ No package-level mutable application state or hidden `init()` service initializa
 - Engine unit tests use an in-memory resolver fake to verify A/AAAA forwarding, unsupported query types, malformed question sets, upstream failure, mismatched upstream responses, request-policy injection and transport-peer IP extraction.
 - EDNS unit tests verify OPT creation, UDP payload size, DO-bit handling, preservation of existing options, and consolidation of multiple OPT records.
 - ECS unit tests verify IPv4 `/24` and IPv6 `/64` masking, replacement of duplicate ECS options, peer/request/disabled modes, trusted-client restrictions, preservation of other EDNS options, no-IP behaviour, strict JSON loading, profile validation, and exact/longest-suffix domain selection.
+- Domain override tests verify strict JSON loading, domain and IPv4 validation, case-insensitive exact matching, local A-answer generation, AAAA pass-through, EDNS metadata on local replies, and upstream bypass for overridden A queries.
 - DoH tests use `httptest` to verify RFC 8484 POST headers and wire payload, HTTP status handling, content type, malformed/oversized body, and response identity.
 - DNS server integration tests bind a loopback ephemeral port and issue actual UDP and TCP DNS queries before checking graceful cancellation.
 - The GitHub Actions matrix runs native tests on Windows and Linux, and cross-builds Windows AMD64, Linux AMD64, and Linux ARM64.
 
 ## Deferred scope
 
-Phase 3 does not implement inbound DoT, domain overrides, IPv6 filtering, Cloudflare preferred IPv4 substitution, policy hot reload, administration APIs, client ACLs, rate limiting, systemd integration, or production deployment. Each feature is to be introduced with its own tests and configuration contract in its planned phase.
+Phase 4 domain overrides are exact-match IPv4 A-record rules loaded at startup; wildcard matching, hot reload, runtime editing, and atomic admin updates remain deferred to the administration phase. Inbound DoT, IPv6 filtering, Cloudflare preferred IPv4 substitution, administration APIs, client ACLs, rate limiting, systemd integration, and production deployment are also still deferred.

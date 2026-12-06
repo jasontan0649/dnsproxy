@@ -95,6 +95,14 @@ func Validate(cfg Config) error {
 		}
 	}
 
+	overrides := cfg.DNS.Policies.Overrides
+	if strings.ContainsRune(overrides.File, '\x00') {
+		return fmt.Errorf("dns.policies.overrides.file contains a NUL character")
+	}
+	if overrides.Enabled && strings.TrimSpace(overrides.File) == "" {
+		return fmt.Errorf("dns.policies.overrides.file cannot be empty when domain overrides are enabled")
+	}
+
 	return nil
 }
 

@@ -18,6 +18,7 @@ import (
 	"github.com/jasontan0649/dnsproxy/internal/platform"
 	ecspolicy "github.com/jasontan0649/dnsproxy/internal/policy/ecs"
 	ednspolicy "github.com/jasontan0649/dnsproxy/internal/policy/edns"
+	overridepolicy "github.com/jasontan0649/dnsproxy/internal/policy/override"
 	"github.com/jasontan0649/dnsproxy/internal/resolver/doh"
 )
 
@@ -100,6 +101,16 @@ func run(args []string, stdout, stderr io.Writer) error {
 		}
 	}
 
+	var domainOverridePolicy *overridepolicy.Policy
+	overrideSettings := cfg.DNS.Policies.Overrides
+	if overrideSettings.Enabled {
+		overridePath := resolveConfigRelativePath(absoluteConfigPath, overrideSettings.File)
+		domainOverridePolicy, err = overridepolicy.Load(overridePath)
+		if err != nil {
+			return fmt.Errorf("load domain overrides: %w", err)
+		}
+	}
+
 	if *checkConfig {
 		_, err := fmt.Fprintf(stdout, "Configuration is valid: %s\n", absoluteConfigPath)
 		return err
@@ -165,7 +176,18 @@ func run(args []string, stdout, stderr io.Writer) error {
 		logger.Info("ECS policy disabled or set to disabled mode")
 	}
 
-	engine, err := dnsserver.NewEngine(upstream, logger, requestPolicies...)
+	var responsePolicies []dnsserver.ResponsePolicy
+	if domainOverridePolicy != nil {
+		responsePolicies = append(responsePolicies, domainOverridePolicy)
+		logger.Info("domain override policy enabled",
+			"entries", domainOverridePolicy.Count(),
+			"file", resolveConfigRelativePath(absoluteConfigPath, overrideSettings.File),
+		)
+	} else {
+		logger.Info("domain override policy disabled")
+	}
+
+	engine, err := dnsserver.NewEngineWithPolicies(upstream, logger, responsePolicies, requestPolicies...)
 	if err != nil {
 		return fmt.Errorf("initialise DNS engine: %w", err)
 	}

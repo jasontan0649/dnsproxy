@@ -13,6 +13,7 @@ import (
 
 	ecspolicy "github.com/jasontan0649/dnsproxy/internal/policy/ecs"
 	ednspolicy "github.com/jasontan0649/dnsproxy/internal/policy/edns"
+	overridepolicy "github.com/jasontan0649/dnsproxy/internal/policy/override"
 	"github.com/miekg/dns"
 )
 
@@ -397,5 +398,87 @@ func TestEngineLogsActualForwardedECSInRequestMode(t *testing.T) {
 	}
 	if !strings.Contains(logOutput.String(), "subnet=1.2.3.4") {
 		t.Fatalf("debug logs do not show forwarded ECS subnet: %s", logOutput.String())
+	}
+}
+
+func TestEngineDomainOverrideAnswersAWithoutUpstream(t *testing.T) {
+	override, err := overridepolicy.New(map[string]string{
+		"example.com": "192.0.2.10",
+	})
+	if err != nil {
+		t.Fatalf("overridepolicy.New() error = %v", err)
+	}
+	upstreamCalls := 0
+	engine, err := NewEngineWithPolicies(
+		resolverFunc(func(context.Context, *dns.Msg) (*dns.Msg, error) {
+			upstreamCalls++
+			return nil, errors.New("upstream must not be called for an override")
+		}),
+		slog.New(slog.NewTextHandler(io.Discard, nil)),
+		[]ResponsePolicy{override},
+	)
+	if err != nil {
+		t.Fatalf("NewEngineWithPolicies() error = %v", err)
+	}
+
+	request := new(dns.Msg)
+	request.SetQuestion("EXAMPLE.com.", dns.TypeA)
+	request.Id = 4321
+	response := engine.Process(context.Background(), request)
+	if response.Rcode != dns.RcodeSuccess || response.Id != request.Id {
+		t.Fatalf("override response = ID %d RCODE %s, want ID %d NOERROR", response.Id, dns.RcodeToString[response.Rcode], request.Id)
+	}
+	if len(response.Answer) != 1 {
+		t.Fatalf("answer count = %d, want 1", len(response.Answer))
+	}
+	answer, ok := response.Answer[0].(*dns.A)
+	if !ok || !answer.A.Equal(net.ParseIP("192.0.2.10")) {
+		t.Fatalf("override answer = %#v, want A 192.0.2.10", response.Answer[0])
+	}
+	if upstreamCalls != 0 {
+		t.Fatalf("upstream calls = %d, want 0", upstreamCalls)
+	}
+}
+
+func TestEngineAAAAQueryDoesNotUseARecordOverride(t *testing.T) {
+	override, err := overridepolicy.New(map[string]string{
+		"example.com": "192.0.2.10",
+	})
+	if err != nil {
+		t.Fatalf("overridepolicy.New() error = %v", err)
+	}
+	upstreamCalls := 0
+	engine, err := NewEngineWithPolicies(
+		resolverFunc(func(_ context.Context, query *dns.Msg) (*dns.Msg, error) {
+			upstreamCalls++
+			if query.Question[0].Qtype != dns.TypeAAAA {
+				t.Fatalf("upstream qtype = %d, want AAAA", query.Question[0].Qtype)
+			}
+			response := new(dns.Msg)
+			response.SetReply(query)
+			response.Answer = append(response.Answer, &dns.AAAA{
+				Hdr:  dns.RR_Header{Name: query.Question[0].Name, Rrtype: dns.TypeAAAA, Class: dns.ClassINET, Ttl: 60},
+				AAAA: net.ParseIP("2001:db8::10"),
+			})
+			return response, nil
+		}),
+		slog.New(slog.NewTextHandler(io.Discard, nil)),
+		[]ResponsePolicy{override},
+	)
+	if err != nil {
+		t.Fatalf("NewEngineWithPolicies() error = %v", err)
+	}
+
+	request := new(dns.Msg)
+	request.SetQuestion("example.com.", dns.TypeAAAA)
+	response := engine.Process(context.Background(), request)
+	if response.Rcode != dns.RcodeSuccess || len(response.Answer) != 1 {
+		t.Fatalf("AAAA response RCODE=%s answers=%d, want NOERROR/1", dns.RcodeToString[response.Rcode], len(response.Answer))
+	}
+	if _, ok := response.Answer[0].(*dns.AAAA); !ok {
+		t.Fatalf("AAAA query returned answer type %T, want *dns.AAAA", response.Answer[0])
+	}
+	if upstreamCalls != 1 {
+		t.Fatalf("upstream calls = %d, want 1", upstreamCalls)
 	}
 }

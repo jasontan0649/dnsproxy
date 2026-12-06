@@ -48,3 +48,8 @@ dns:
       profiles_file: policies/ecs-profiles.json
       optimization_profiles_file: policies/ecs-optimization-profiles.json
       domain_profiles_file: policies/domain-ecs-profiles.json
+
+    overrides:
+      # Exact-domain IPv4 A-record overrides. Disabled by default.
+      enabled: false
+      file: policies/overrides.json

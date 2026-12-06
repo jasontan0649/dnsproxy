@@ -185,3 +185,45 @@ func TestLoadRejectsInvalidEDNSPayloadSize(t *testing.T) {
 		t.Fatalf("Load() error = %v, want EDNS UDP payload validation error", err)
 	}
 }
+
+func TestLoadAppliesDomainOverrideDefaults(t *testing.T) {
+	path := writeConfig(t, "app:\n  name: Test Proxy\n")
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.DNS.Policies.Overrides.Enabled {
+		t.Fatal("domain overrides should be disabled by default")
+	}
+	if cfg.DNS.Policies.Overrides.File != "policies/overrides.json" {
+		t.Fatalf("override file default = %q, want policies/overrides.json", cfg.DNS.Policies.Overrides.File)
+	}
+}
+
+func TestLoadAcceptsEnabledDomainOverrides(t *testing.T) {
+	path := writeConfig(t, `dns:
+  policies:
+    overrides:
+      enabled: true
+      file: policies/overrides.json
+`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if !cfg.DNS.Policies.Overrides.Enabled {
+		t.Fatal("domain overrides should be enabled")
+	}
+}
+
+func TestLoadRejectsEnabledDomainOverridesWithoutFile(t *testing.T) {
+	path := writeConfig(t, `dns:
+  policies:
+    overrides:
+      enabled: true
+      file: ""
+`)
+	if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "dns.policies.overrides.file") {
+		t.Fatalf("Load() error = %v, want override file validation error", err)
+	}
+}

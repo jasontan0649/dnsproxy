@@ -32,8 +32,15 @@ type DNSConfig struct {
 }
 
 type DNSPoliciesConfig struct {
-	EDNS EDNSConfig `yaml:"edns"`
-	ECS  ECSConfig  `yaml:"ecs"`
+	EDNS      EDNSConfig      `yaml:"edns"`
+	ECS       ECSConfig       `yaml:"ecs"`
+	Overrides OverridesConfig `yaml:"overrides"`
+}
+
+// OverridesConfig controls exact-domain IPv4 A-record overrides.
+type OverridesConfig struct {
+	Enabled bool   `yaml:"enabled"`
+	File    string `yaml:"file"`
 }
 
 // EDNSConfig controls the EDNS(0) OPT record added to upstream DNS requests.
@@ -101,6 +108,10 @@ func Default() Config {
 					ProfilesFile:             "policies/ecs-profiles.json",
 					OptimizationProfilesFile: "policies/ecs-optimization-profiles.json",
 					DomainProfilesFile:       "policies/domain-ecs-profiles.json",
+				},
+				Overrides: OverridesConfig{
+					Enabled: false,
+					File:    "policies/overrides.json",
 				},
 			},
 		},

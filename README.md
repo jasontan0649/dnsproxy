@@ -185,3 +185,40 @@ Phase 3 does **not** include DoT, domain overrides, IPv6 filtering, Cloudflare p
 Only settings actively used by the implemented features are accepted. Unknown YAML fields are rejected. Production configuration, policy data, TLS private keys, runtime data, and generated binaries must remain outside source control.
 
 See [`docs/architecture.md`](docs/architecture.md) for package boundaries, dependency direction, the request path, lifecycle design, and known scope limits.
+
+## Phase 4: Domain overrides
+
+Phase 4 adds an optional exact-domain IPv4 A-record override policy. It is
+configured under `dns.policies.overrides` and reads a strict JSON document
+relative to the active YAML configuration file:
+
+```yaml
+dns:
+  policies:
+    overrides:
+      enabled: false
+      file: policies/overrides.json
+```
+
+Example `configs/policies/overrides.json`:
+
+```json
+{
+  "overrides": {
+    "example.com": "192.0.2.10",
+    "internal.example.com": "10.0.0.5"
+  }
+}
+```
+
+Only exact, case-insensitive domain matches are supported; wildcard and suffix
+rules are deliberately not part of this phase. Each mapping must contain a
+valid IPv4 address. An A query matching an entry is answered locally with a
+300-second TTL and does not reach the upstream resolver. AAAA queries never
+receive an A record; they continue through normal upstream resolution. Other
+supported query validation behaviour is unchanged.
+
+The override catalogue is loaded and validated during startup. Changes to the
+JSON file require an application restart. Runtime editing, atomic persistence,
+and administration APIs are reserved for the later administration phase.
+Overrides are disabled by default.
