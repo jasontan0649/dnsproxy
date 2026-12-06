@@ -18,6 +18,7 @@ import (
 	"github.com/jasontan0649/dnsproxy/internal/platform"
 	ecspolicy "github.com/jasontan0649/dnsproxy/internal/policy/ecs"
 	ednspolicy "github.com/jasontan0649/dnsproxy/internal/policy/edns"
+	ipv6filter "github.com/jasontan0649/dnsproxy/internal/policy/ipv6filter"
 	overridepolicy "github.com/jasontan0649/dnsproxy/internal/policy/override"
 	"github.com/jasontan0649/dnsproxy/internal/resolver/doh"
 )
@@ -111,6 +112,16 @@ func run(args []string, stdout, stderr io.Writer) error {
 		}
 	}
 
+	var ipv6FilterPolicy *ipv6filter.Policy
+	ipv6FilterSettings := cfg.DNS.Policies.IPv6Filter
+	if ipv6FilterSettings.Enabled {
+		ipv6FilterPath := resolveConfigRelativePath(absoluteConfigPath, ipv6FilterSettings.File)
+		ipv6FilterPolicy, err = ipv6filter.Load(ipv6FilterPath)
+		if err != nil {
+			return fmt.Errorf("load IPv6 filtering policy: %w", err)
+		}
+	}
+
 	if *checkConfig {
 		_, err := fmt.Fprintf(stdout, "Configuration is valid: %s\n", absoluteConfigPath)
 		return err
@@ -187,7 +198,21 @@ func run(args []string, stdout, stderr io.Writer) error {
 		logger.Info("domain override policy disabled")
 	}
 
-	engine, err := dnsserver.NewEngineWithPolicies(upstream, logger, responsePolicies, requestPolicies...)
+	var responseProcessors []dnsserver.ResponseProcessor
+	if ipv6FilterPolicy != nil {
+		ipv4Rules, ipv6Rules, cnameRules := ipv6FilterPolicy.Counts()
+		responseProcessors = append(responseProcessors, ipv6FilterPolicy)
+		logger.Info("IPv6 filtering policy enabled",
+			"ipv4_rules", ipv4Rules,
+			"ipv6_rules", ipv6Rules,
+			"cname_rules", cnameRules,
+			"file", resolveConfigRelativePath(absoluteConfigPath, ipv6FilterSettings.File),
+		)
+	} else {
+		logger.Info("IPv6 filtering policy disabled")
+	}
+
+	engine, err := dnsserver.NewEngineWithPipeline(upstream, logger, responsePolicies, responseProcessors, requestPolicies...)
 	if err != nil {
 		return fmt.Errorf("initialise DNS engine: %w", err)
 	}

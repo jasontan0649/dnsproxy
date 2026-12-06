@@ -1,6 +1,6 @@
 # DNS Proxy 2.0
 
-A modular, cross-platform Go DNS proxy. The repository implements **Phase 1 — Clean Foundation**, **Phase 2 — Core DNS Functionality**, and **Phase 3 — EDNS Client Subnet (ECS)**: strict YAML configuration, structured logging, UDP/TCP DNS listeners, a Google Public DNS RFC 8484 DoH resolver, and an independently configurable ECS request policy.
+A modular, cross-platform Go DNS proxy. The repository implements the clean foundation, core UDP/TCP DNS resolution, EDNS(0), ECS, exact-domain IPv4 overrides, and optional IPv4/IPv6/CNAME filtering for AAAA responses.
 
 ## Requirements
 
@@ -176,16 +176,6 @@ go build ./cmd/dnsproxy
 
 On Windows, run `./scripts/test-all.ps1` from PowerShell to run native tests and cross-build Windows AMD64, Linux AMD64, and Linux ARM64.
 
-## Not implemented yet
-
-Phase 3 does **not** include DoT, domain overrides, IPv6 filtering, Cloudflare preferred IP selection, policy hot reload, an administration interface, ACLs, or rate limiting. These will be introduced in their planned phases. VPS deployment is intentionally deferred until the application is complete.
-
-## Configuration scope
-
-Only settings actively used by the implemented features are accepted. Unknown YAML fields are rejected. Production configuration, policy data, TLS private keys, runtime data, and generated binaries must remain outside source control.
-
-See [`docs/architecture.md`](docs/architecture.md) for package boundaries, dependency direction, the request path, lifecycle design, and known scope limits.
-
 ## Phase 4: Domain overrides
 
 Phase 4 adds an optional exact-domain IPv4 A-record override policy. It is
@@ -222,3 +212,43 @@ The override catalogue is loaded and validated during startup. Changes to the
 JSON file require an application restart. Runtime editing, atomic persistence,
 and administration APIs are reserved for the later administration phase.
 Overrides are disabled by default.
+
+
+## Phase 5 — IPv6 response filtering
+
+IPv6 filtering is an optional response processor configured under `dns.policies.ipv6_filter`. It reads the `policies/ipv6_block.json` file relative to the active YAML configuration. The policy supports IPv4 and IPv6 addresses/CIDR prefixes plus CNAME target rules:
+
+```yaml
+dns:
+  policies:
+    ipv6_filter:
+      enabled: true
+      file: policies/ipv6_block.json
+```
+
+Example `configs/policies/ipv6_block.json`:
+
+```json
+{
+  "ipv4": ["198.51.100.0/24", "203.0.113.10"],
+  "ipv6": ["2001:db8:dead::/48"],
+  "cname": [
+    {"domain": "blocked.example", "match": "suffix"},
+    {"domain": "exact-block.example", "match": "exact"}
+  ]
+}
+```
+
+Address entries accept either a CIDR prefix or a single IP address (treated as `/32` or `/128`). CNAME rules support `exact` and label-aware `suffix` matching. A suffix rule matches the apex domain and its subdomains, but not lookalike names such as `notblocked.example`.
+
+The filter runs only for IN-class AAAA queries after a valid upstream AAAA response. Returned AAAA addresses are checked against IPv6 rules, and CNAME targets are checked against CNAME rules. When IPv4 or CNAME rules require it, the engine makes one internal supporting A lookup. That lookup reuses the prepared upstream EDNS/ECS metadata and can use local A-record overrides, but it bypasses the general response-processor pipeline so it cannot recursively invoke IPv6 filtering. Only a processor that explicitly implements the supporting-A hook can transform this internal A response (for example, a future preferred-IPv4 policy). Ordinary A queries are not modified. If any configured rule blocks the result, the client receives a NOERROR response with an empty Answer section; the OPT record and Authority section are retained, while other Additional data is removed. A failed required supporting A lookup returns SERVFAIL rather than silently bypassing the configured filter. Filtering is disabled by default.
+
+## Not implemented yet
+
+Inbound DoT, Cloudflare preferred IP selection, policy hot reload, an administration interface, ACLs, and rate limiting remain planned. VPS deployment is intentionally deferred until the application is complete.
+
+## Configuration scope
+
+Only settings actively used by the implemented features are accepted. Unknown YAML fields are rejected. Production configuration, policy data, TLS private keys, runtime data, and generated binaries must remain outside source control.
+
+See [`docs/architecture.md`](docs/architecture.md) for package boundaries, dependency direction, the request path, lifecycle design, and known scope limits.

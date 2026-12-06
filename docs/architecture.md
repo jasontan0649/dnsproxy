@@ -1,4 +1,4 @@
-# DNS Proxy 2.0 — Phase 1, Phase 2 and Phase 3 Architecture
+# DNS Proxy 2.0 — Architecture through Phase 5
 
 ## Architectural overview
 
@@ -19,6 +19,7 @@ Phase 2 adds inbound UDP/TCP DNS service and outbound Google DoH resolution. Pha
 | `internal/policy/edns` | Ensure one EDNS(0) OPT record and apply configured UDP payload size and DNSSEC OK bit | Select or rewrite ECS subnets |
 | `internal/policy/ecs` | Load and validate ECS profiles; derive peer ECS or accept ECS from trusted request clients; strip ECS when disabled | Own DNS listeners or perform upstream resolution |
 | `internal/policy/override` | Load and validate exact-domain IPv4 mappings; locally answer matching A queries | Modify AAAA responses, own storage lifecycle, or perform upstream resolution |
+| `internal/policy/ipv6filter` | Inspect AAAA, supporting A, and CNAME records against configured IPv4/IPv6/domain rules | Bind sockets, perform recursive client-pipeline lookups, or own resolver transport |
 | `internal/resolver` | Narrow upstream resolver interface | Apply response policies |
 | `internal/resolver/doh` | RFC 8484 HTTP transport to Google Public DNS | Decide which client requests should be accepted |
 
@@ -82,10 +83,17 @@ Google DoH (RFC 8484 POST, application/dns-message)
 Validate response ID, opcode, response flag and question
       |
       v
-Return upstream DNS message, or a DNS error response
+Post-upstream response processors
+  - IPv6 filter runs only for AAAA responses
+  - inspect returned IPv6 and CNAME records
+  - make a direct supporting A lookup when IPv4/CNAME rules require it
+  - bypass response processors for the internal lookup to prevent recursion
+      |
+      v
+Return upstream/filtered DNS message, or a DNS error response
 ```
 
-`internal/dnsserver` depends on the resolver interface, not the DoH package. The DoH implementation does not know about inbound transport or policy decisions. A and AAAA requests follow the same engine and resolver path; no special IPv6 supporting lookup exists yet.
+`internal/dnsserver` depends on the resolver interface, not the DoH package. The DoH implementation does not know about inbound transport or policy decisions. Local response policies (such as domain overrides) can answer an A query before upstream resolution. Post-upstream response processors (such as IPv6 filtering) operate only after the upstream response has been validated. The IPv6 processor receives a callback for a supporting A lookup; the engine reuses the prepared EDNS/ECS request metadata, checks local A response policies, and otherwise calls the resolver directly without recursively invoking the general response-processor pipeline. A dedicated optional supporting-A hook is available for future A-response transformations that are safe to apply to this internal lookup.
 
 ## Phase 2 request and error semantics
 
@@ -93,7 +101,7 @@ Return upstream DNS message, or a DNS error response
 - Unsupported query types, classes, or opcodes receive `NOTIMP`.
 - A missing/multiple question or invalid/non-FQDN name receives `FORMERR`.
 - Upstream HTTP/network errors, malformed responses, or response identity mismatches receive `SERVFAIL`.
-- A valid upstream response is returned without rewriting its answer, authority, additional, TTL, DNSSEC or EDNS data.
+- A valid upstream response is returned unchanged unless a configured response processor (currently IPv6 filtering for AAAA queries) explicitly transforms it.
 
 The miekg/dns server also rejects malformed DNS wire messages before the engine and records them through its invalid-message callback.
 
@@ -146,6 +154,9 @@ dns:
     overrides:
       enabled: false
       file: policies/overrides.json
+    ipv6_filter:
+      enabled: false
+      file: policies/ipv6_block.json
 ```
 
 `dns.listen.udp` and `dns.listen.tcp` are independent host:port addresses. The upstream URL must be HTTPS; the timeout is a positive Go duration string. Unknown YAML fields are rejected so configuration cannot silently claim to enable a feature that has not been implemented.
@@ -168,10 +179,10 @@ Only the platform package knows OS-specific defaults. Runtime code never infers 
 3. Resolve the data directory using platform defaults or a path relative to the config file.
 4. Construct the `slog` logger.
 5. Construct the configured upstream DoH resolver.
-6. Construct the DNS engine with the resolver interface and logger.
-7. Construct the UDP/TCP server with the engine as its `dns.Handler`.
-8. Inject the DNS server into `app.Application` as a long-running service.
-9. Construct the EDNS request policy when enabled. If ECS is enabled in `peer` or `request` mode, resolve its JSON policy paths relative to the active YAML file, load and validate all profile references and trusted CIDRs, and inject it into the DNS engine. Otherwise inject a stripping ECS policy so client-supplied ECS is never forwarded accidentally.
+6. Construct the configured EDNS/ECS request policies and load enabled JSON policy files (domain overrides and IPv6 filtering) relative to the active YAML file.
+7. Construct the DNS engine with local response policies, post-upstream response processors, request policies, the resolver interface, and logger.
+8. Construct the UDP/TCP server with the engine as its `dns.Handler`.
+9. Inject the DNS server into `app.Application` as a long-running service.
 10. Run under an OS-aware signal context; cancellation shuts down both listeners.
 
 No package-level mutable application state or hidden `init()` service initialization is used.
@@ -182,10 +193,11 @@ No package-level mutable application state or hidden `init()` service initializa
 - EDNS unit tests verify OPT creation, UDP payload size, DO-bit handling, preservation of existing options, and consolidation of multiple OPT records.
 - ECS unit tests verify IPv4 `/24` and IPv6 `/64` masking, replacement of duplicate ECS options, peer/request/disabled modes, trusted-client restrictions, preservation of other EDNS options, no-IP behaviour, strict JSON loading, profile validation, and exact/longest-suffix domain selection.
 - Domain override tests verify strict JSON loading, domain and IPv4 validation, case-insensitive exact matching, local A-answer generation, AAAA pass-through, EDNS metadata on local replies, and upstream bypass for overridden A queries.
+- IPv6 filtering tests verify IPv4/IPv6 CIDR validation, allowed and blocked AAAA answers, CNAME exact/suffix matching, supporting A lookup for IPv4/CNAME rules, use of local A overrides, propagation of prepared EDNS settings, fail-closed supporting lookup errors, and that ordinary A queries are untouched.
 - DoH tests use `httptest` to verify RFC 8484 POST headers and wire payload, HTTP status handling, content type, malformed/oversized body, and response identity.
 - DNS server integration tests bind a loopback ephemeral port and issue actual UDP and TCP DNS queries before checking graceful cancellation.
 - The GitHub Actions matrix runs native tests on Windows and Linux, and cross-builds Windows AMD64, Linux AMD64, and Linux ARM64.
 
 ## Deferred scope
 
-Phase 4 domain overrides are exact-match IPv4 A-record rules loaded at startup; wildcard matching, hot reload, runtime editing, and atomic admin updates remain deferred to the administration phase. Inbound DoT, IPv6 filtering, Cloudflare preferred IPv4 substitution, administration APIs, client ACLs, rate limiting, systemd integration, and production deployment are also still deferred.
+Domain overrides are exact-match IPv4 A-record rules loaded at startup; wildcard matching, hot reload, runtime editing, and atomic admin updates remain deferred to the administration phase. IPv6 filtering rules are also loaded at startup; hot reload remains deferred. Inbound DoT, Cloudflare preferred IPv4 substitution, administration APIs, client ACLs, rate limiting, systemd integration, and production deployment are still deferred.

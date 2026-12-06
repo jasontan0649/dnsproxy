@@ -13,6 +13,7 @@ import (
 
 	ecspolicy "github.com/jasontan0649/dnsproxy/internal/policy/ecs"
 	ednspolicy "github.com/jasontan0649/dnsproxy/internal/policy/edns"
+	ipv6filter "github.com/jasontan0649/dnsproxy/internal/policy/ipv6filter"
 	overridepolicy "github.com/jasontan0649/dnsproxy/internal/policy/override"
 	"github.com/miekg/dns"
 )
@@ -480,5 +481,305 @@ func TestEngineAAAAQueryDoesNotUseARecordOverride(t *testing.T) {
 	}
 	if upstreamCalls != 1 {
 		t.Fatalf("upstream calls = %d, want 1", upstreamCalls)
+	}
+}
+
+func TestEngineIPv6FilterBlocksBlockedAAAAAddress(t *testing.T) {
+	filter, err := ipv6filter.New(ipv6filter.Rules{IPv6: []string{"2001:db8:dead::/48"}})
+	if err != nil {
+		t.Fatalf("New IPv6 policy: %v", err)
+	}
+	upstreamCalls := 0
+	engine, err := NewEngineWithPipeline(
+		resolverFunc(func(_ context.Context, query *dns.Msg) (*dns.Msg, error) {
+			upstreamCalls++
+			response := new(dns.Msg)
+			response.SetReply(query)
+			response.Answer = []dns.RR{
+				&dns.AAAA{Hdr: dns.RR_Header{Name: query.Question[0].Name, Rrtype: dns.TypeAAAA, Class: dns.ClassINET, Ttl: 60}, AAAA: net.ParseIP("2001:db8:dead::10")},
+			}
+			return response, nil
+		}),
+		slog.New(slog.NewTextHandler(io.Discard, nil)),
+		nil,
+		[]ResponseProcessor{filter},
+	)
+	if err != nil {
+		t.Fatalf("NewEngineWithPipeline() error = %v", err)
+	}
+
+	request := new(dns.Msg)
+	request.SetQuestion("host.example.", dns.TypeAAAA)
+	response := engine.Process(context.Background(), request)
+	if response.Rcode != dns.RcodeSuccess || len(response.Answer) != 0 {
+		t.Fatalf("filtered response = RCODE %s, answers %v; want NOERROR and empty answer", dns.RcodeToString[response.Rcode], response.Answer)
+	}
+	if upstreamCalls != 1 {
+		t.Fatalf("upstream calls = %d, want 1 (IPv6 rule needs no supporting A lookup)", upstreamCalls)
+	}
+}
+
+func TestEngineIPv6FilterUsesInternalSupportingALookupWithoutRecursion(t *testing.T) {
+	filter, err := ipv6filter.New(ipv6filter.Rules{IPv4: []string{"198.51.100.0/24"}})
+	if err != nil {
+		t.Fatalf("New IPv6 policy: %v", err)
+	}
+	var qtypes []uint16
+	requestPolicyCalls := 0
+	requestPolicy := requestPolicyFunc(func(query *dns.Msg, _ netip.Addr) error {
+		requestPolicyCalls++
+		query.SetEdns0(1232, false)
+		return nil
+	})
+	upstream := resolverFunc(func(_ context.Context, query *dns.Msg) (*dns.Msg, error) {
+		qtype := query.Question[0].Qtype
+		qtypes = append(qtypes, qtype)
+		if query.IsEdns0() == nil {
+			t.Fatal("request policy EDNS settings were not reused for upstream lookup")
+		}
+		response := new(dns.Msg)
+		response.SetReply(query)
+		switch qtype {
+		case dns.TypeAAAA:
+			response.Answer = []dns.RR{
+				&dns.AAAA{Hdr: dns.RR_Header{Name: query.Question[0].Name, Rrtype: dns.TypeAAAA, Class: dns.ClassINET, Ttl: 60}, AAAA: net.ParseIP("2001:db8::10")},
+			}
+		case dns.TypeA:
+			response.Answer = []dns.RR{
+				&dns.A{Hdr: dns.RR_Header{Name: query.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.ParseIP("198.51.100.8").To4()},
+			}
+		default:
+			t.Fatalf("unexpected upstream query type %d", qtype)
+		}
+		return response, nil
+	})
+	engine, err := NewEngineWithPipeline(
+		upstream,
+		slog.New(slog.NewTextHandler(io.Discard, nil)),
+		nil,
+		[]ResponseProcessor{filter},
+		requestPolicy,
+	)
+	if err != nil {
+		t.Fatalf("NewEngineWithPipeline() error = %v", err)
+	}
+
+	request := new(dns.Msg)
+	request.SetQuestion("host.example.", dns.TypeAAAA)
+	response := engine.Process(context.Background(), request)
+	if response.Rcode != dns.RcodeSuccess || len(response.Answer) != 0 {
+		t.Fatalf("filtered response = RCODE %s, answers %v; want NOERROR and empty answer", dns.RcodeToString[response.Rcode], response.Answer)
+	}
+	if len(qtypes) != 2 || qtypes[0] != dns.TypeAAAA || qtypes[1] != dns.TypeA {
+		t.Fatalf("upstream qtypes = %v, want one AAAA followed by one supporting A", qtypes)
+	}
+	if requestPolicyCalls != 1 {
+		t.Fatalf("request policy calls = %d, want 1; internal lookup should reuse prepared request", requestPolicyCalls)
+	}
+}
+
+func TestEngineIPv6FilterChecksSupportingACNAMEChain(t *testing.T) {
+	filter, err := ipv6filter.New(ipv6filter.Rules{CNAME: []ipv6filter.DomainRule{{Domain: "blocked.example", Match: "suffix"}}})
+	if err != nil {
+		t.Fatalf("New IPv6 policy: %v", err)
+	}
+	upstreamCalls := 0
+	engine, err := NewEngineWithPipeline(
+		resolverFunc(func(_ context.Context, query *dns.Msg) (*dns.Msg, error) {
+			upstreamCalls++
+			response := new(dns.Msg)
+			response.SetReply(query)
+			if query.Question[0].Qtype == dns.TypeAAAA {
+				response.Answer = []dns.RR{
+					&dns.AAAA{Hdr: dns.RR_Header{Name: query.Question[0].Name, Rrtype: dns.TypeAAAA, Class: dns.ClassINET, Ttl: 60}, AAAA: net.ParseIP("2001:db8::10")},
+				}
+			} else {
+				response.Answer = []dns.RR{
+					&dns.CNAME{Hdr: dns.RR_Header{Name: query.Question[0].Name, Rrtype: dns.TypeCNAME, Class: dns.ClassINET, Ttl: 60}, Target: "alias.blocked.example."},
+					&dns.A{Hdr: dns.RR_Header{Name: "alias.blocked.example.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.ParseIP("203.0.113.10").To4()},
+				}
+			}
+			return response, nil
+		}),
+		slog.New(slog.NewTextHandler(io.Discard, nil)),
+		nil,
+		[]ResponseProcessor{filter},
+	)
+	if err != nil {
+		t.Fatalf("NewEngineWithPipeline() error = %v", err)
+	}
+
+	request := new(dns.Msg)
+	request.SetQuestion("host.example.", dns.TypeAAAA)
+	response := engine.Process(context.Background(), request)
+	if response.Rcode != dns.RcodeSuccess || len(response.Answer) != 0 {
+		t.Fatalf("filtered response = RCODE %s, answers %v; want NOERROR and empty answer", dns.RcodeToString[response.Rcode], response.Answer)
+	}
+	if upstreamCalls != 2 {
+		t.Fatalf("upstream calls = %d, want AAAA plus one internal A lookup", upstreamCalls)
+	}
+}
+
+func TestEngineIPv6FilterDoesNotChangeOrdinaryAQueries(t *testing.T) {
+	filter, err := ipv6filter.New(ipv6filter.Rules{IPv4: []string{"198.51.100.0/24"}})
+	if err != nil {
+		t.Fatalf("New IPv6 policy: %v", err)
+	}
+	upstreamCalls := 0
+	engine, err := NewEngineWithPipeline(
+		resolverFunc(func(_ context.Context, query *dns.Msg) (*dns.Msg, error) {
+			upstreamCalls++
+			response := new(dns.Msg)
+			response.SetReply(query)
+			response.Answer = []dns.RR{
+				&dns.A{Hdr: dns.RR_Header{Name: query.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.ParseIP("198.51.100.8").To4()},
+			}
+			return response, nil
+		}),
+		slog.New(slog.NewTextHandler(io.Discard, nil)),
+		nil,
+		[]ResponseProcessor{filter},
+	)
+	if err != nil {
+		t.Fatalf("NewEngineWithPipeline() error = %v", err)
+	}
+
+	request := new(dns.Msg)
+	request.SetQuestion("host.example.", dns.TypeA)
+	response := engine.Process(context.Background(), request)
+	if len(response.Answer) != 1 || response.Answer[0].Header().Rrtype != dns.TypeA {
+		t.Fatalf("A response = %v, want unchanged A answer", response.Answer)
+	}
+	if upstreamCalls != 1 {
+		t.Fatalf("upstream calls = %d, want 1", upstreamCalls)
+	}
+}
+
+func TestEngineIPv6FilterReturnsSERVFAILWhenSupportingALookupFails(t *testing.T) {
+	filter, err := ipv6filter.New(ipv6filter.Rules{IPv4: []string{"198.51.100.0/24"}})
+	if err != nil {
+		t.Fatalf("New IPv6 policy: %v", err)
+	}
+	engine, err := NewEngineWithPipeline(
+		resolverFunc(func(_ context.Context, query *dns.Msg) (*dns.Msg, error) {
+			response := new(dns.Msg)
+			response.SetReply(query)
+			if query.Question[0].Qtype == dns.TypeAAAA {
+				response.Answer = []dns.RR{
+					&dns.AAAA{Hdr: dns.RR_Header{Name: query.Question[0].Name, Rrtype: dns.TypeAAAA, Class: dns.ClassINET, Ttl: 60}, AAAA: net.ParseIP("2001:db8::10")},
+				}
+				return response, nil
+			}
+			return nil, errors.New("supporting A upstream unavailable")
+		}),
+		slog.New(slog.NewTextHandler(io.Discard, nil)),
+		nil,
+		[]ResponseProcessor{filter},
+	)
+	if err != nil {
+		t.Fatalf("NewEngineWithPipeline() error = %v", err)
+	}
+	request := new(dns.Msg)
+	request.SetQuestion("host.example.", dns.TypeAAAA)
+	response := engine.Process(context.Background(), request)
+	if response.Rcode != dns.RcodeServerFailure {
+		t.Fatalf("response RCODE = %s, want SERVFAIL", dns.RcodeToString[response.Rcode])
+	}
+}
+
+func TestEngineSupportingALookupUsesLocalAOverrideWithoutRecursion(t *testing.T) {
+	filter, err := ipv6filter.New(ipv6filter.Rules{IPv4: []string{"192.0.2.0/24"}})
+	if err != nil {
+		t.Fatalf("New IPv6 policy: %v", err)
+	}
+	overrides, err := overridepolicy.New(map[string]string{"host.example": "192.0.2.123"})
+	if err != nil {
+		t.Fatalf("New override policy: %v", err)
+	}
+	upstreamCalls := 0
+	engine, err := NewEngineWithPipeline(
+		resolverFunc(func(_ context.Context, query *dns.Msg) (*dns.Msg, error) {
+			upstreamCalls++
+			response := new(dns.Msg)
+			response.SetReply(query)
+			response.Answer = []dns.RR{
+				&dns.AAAA{Hdr: dns.RR_Header{Name: query.Question[0].Name, Rrtype: dns.TypeAAAA, Class: dns.ClassINET, Ttl: 60}, AAAA: net.ParseIP("2001:db8::10")},
+			}
+			return response, nil
+		}),
+		slog.New(slog.NewTextHandler(io.Discard, nil)),
+		[]ResponsePolicy{overrides},
+		[]ResponseProcessor{filter},
+	)
+	if err != nil {
+		t.Fatalf("NewEngineWithPipeline() error = %v", err)
+	}
+	request := new(dns.Msg)
+	request.SetQuestion("host.example.", dns.TypeAAAA)
+	response := engine.Process(context.Background(), request)
+	if response.Rcode != dns.RcodeSuccess || len(response.Answer) != 0 {
+		t.Fatalf("response = RCODE %s, answers %v; want empty filtered AAAA", dns.RcodeToString[response.Rcode], response.Answer)
+	}
+	if upstreamCalls != 1 {
+		t.Fatalf("upstream calls = %d, want 1; internal A override should be local", upstreamCalls)
+	}
+}
+
+type supportingAProcessorProbe struct {
+	mainCalls       int
+	supportingCalls int
+}
+
+func (p *supportingAProcessorProbe) Apply(
+	_ context.Context,
+	_ *dns.Msg,
+	response *dns.Msg,
+	_ func(context.Context, string) (*dns.Msg, error),
+) (*dns.Msg, error) {
+	p.mainCalls++
+	return response, nil
+}
+
+func (p *supportingAProcessorProbe) ApplySupportingA(_ context.Context, _ *dns.Msg, response *dns.Msg) (*dns.Msg, error) {
+	p.supportingCalls++
+	return response, nil
+}
+
+func TestEngineOnlyCallsExplicitSupportingAProcessorHookForInternalLookup(t *testing.T) {
+	filter, err := ipv6filter.New(ipv6filter.Rules{IPv4: []string{"198.51.100.0/24"}})
+	if err != nil {
+		t.Fatalf("New IPv6 policy: %v", err)
+	}
+	probe := &supportingAProcessorProbe{}
+	engine, err := NewEngineWithPipeline(
+		resolverFunc(func(_ context.Context, query *dns.Msg) (*dns.Msg, error) {
+			response := new(dns.Msg)
+			response.SetReply(query)
+			if query.Question[0].Qtype == dns.TypeAAAA {
+				response.Answer = []dns.RR{
+					&dns.AAAA{Hdr: dns.RR_Header{Name: query.Question[0].Name, Rrtype: dns.TypeAAAA, Class: dns.ClassINET, Ttl: 60}, AAAA: net.ParseIP("2001:db8::10")},
+				}
+			} else {
+				response.Answer = []dns.RR{
+					&dns.A{Hdr: dns.RR_Header{Name: query.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.ParseIP("203.0.113.10").To4()},
+				}
+			}
+			return response, nil
+		}),
+		slog.New(slog.NewTextHandler(io.Discard, nil)),
+		nil,
+		[]ResponseProcessor{filter, probe},
+	)
+	if err != nil {
+		t.Fatalf("NewEngineWithPipeline() error = %v", err)
+	}
+	request := new(dns.Msg)
+	request.SetQuestion("host.example.", dns.TypeAAAA)
+	response := engine.Process(context.Background(), request)
+	if response.Rcode != dns.RcodeSuccess || len(response.Answer) != 1 {
+		t.Fatalf("response = RCODE %s, answers %v; want allowed AAAA answer", dns.RcodeToString[response.Rcode], response.Answer)
+	}
+	if probe.mainCalls != 1 || probe.supportingCalls != 1 {
+		t.Fatalf("processor calls = main %d/supporting %d, want 1/1", probe.mainCalls, probe.supportingCalls)
 	}
 }

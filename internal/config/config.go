@@ -32,9 +32,10 @@ type DNSConfig struct {
 }
 
 type DNSPoliciesConfig struct {
-	EDNS      EDNSConfig      `yaml:"edns"`
-	ECS       ECSConfig       `yaml:"ecs"`
-	Overrides OverridesConfig `yaml:"overrides"`
+	EDNS       EDNSConfig       `yaml:"edns"`
+	ECS        ECSConfig        `yaml:"ecs"`
+	Overrides  OverridesConfig  `yaml:"overrides"`
+	IPv6Filter IPv6FilterConfig `yaml:"ipv6_filter"`
 }
 
 // OverridesConfig controls exact-domain IPv4 A-record overrides.
@@ -48,6 +49,12 @@ type EDNSConfig struct {
 	Enabled        bool   `yaml:"enabled"`
 	UDPPayloadSize uint16 `yaml:"udp_payload_size"`
 	DNSSECOK       bool   `yaml:"dnssec_ok"`
+}
+
+// IPv6FilterConfig controls AAAA response filtering using an external JSON file.
+type IPv6FilterConfig struct {
+	Enabled bool   `yaml:"enabled"`
+	File    string `yaml:"file"`
 }
 
 // ECSConfig controls EDNS Client Subnet request processing. ECS is disabled by
@@ -112,6 +119,10 @@ func Default() Config {
 				Overrides: OverridesConfig{
 					Enabled: false,
 					File:    "policies/overrides.json",
+				},
+				IPv6Filter: IPv6FilterConfig{
+					Enabled: false,
+					File:    "policies/ipv6_block.json",
 				},
 			},
 		},

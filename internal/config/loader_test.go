@@ -227,3 +227,45 @@ func TestLoadRejectsEnabledDomainOverridesWithoutFile(t *testing.T) {
 		t.Fatalf("Load() error = %v, want override file validation error", err)
 	}
 }
+
+func TestLoadAppliesIPv6FilterDefaults(t *testing.T) {
+	path := writeConfig(t, "app:\n  name: Test Proxy\n")
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.DNS.Policies.IPv6Filter.Enabled {
+		t.Fatal("IPv6 filtering should be disabled by default")
+	}
+	if cfg.DNS.Policies.IPv6Filter.File != "policies/ipv6_block.json" {
+		t.Fatalf("IPv6 filter file = %q, want policies/ipv6_block.json", cfg.DNS.Policies.IPv6Filter.File)
+	}
+}
+
+func TestLoadAcceptsEnabledIPv6Filter(t *testing.T) {
+	path := writeConfig(t, `dns:
+  policies:
+    ipv6_filter:
+      enabled: true
+      file: policies/ipv6_block.json
+`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if !cfg.DNS.Policies.IPv6Filter.Enabled || cfg.DNS.Policies.IPv6Filter.File != "policies/ipv6_block.json" {
+		t.Fatalf("IPv6 filter configuration = %+v", cfg.DNS.Policies.IPv6Filter)
+	}
+}
+
+func TestLoadRejectsEnabledIPv6FilterWithoutFile(t *testing.T) {
+	path := writeConfig(t, `dns:
+  policies:
+    ipv6_filter:
+      enabled: true
+      file: ""
+`)
+	if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "dns.policies.ipv6_filter.file") {
+		t.Fatalf("Load() error = %v, want IPv6 filter file validation error", err)
+	}
+}

@@ -29,11 +29,34 @@ type ResponsePolicy interface {
 	Resolve(request *dns.Msg) (*dns.Msg, bool, error)
 }
 
+// ResponseProcessor transforms an upstream response after it has been
+// validated. The supporting-A callback performs a direct upstream A lookup
+// using the already prepared request metadata; it does not re-enter response
+// processors, preventing recursive AAAA filtering.
+type ResponseProcessor interface {
+	Apply(
+		ctx context.Context,
+		request *dns.Msg,
+		response *dns.Msg,
+		resolveSupportingA func(context.Context, string) (*dns.Msg, error),
+	) (*dns.Msg, error)
+}
+
+// SupportingAResponseProcessor is an explicit opt-in hook for processors that
+// also need to transform the internal A response used by another policy. The
+// IPv6 filter does not implement this interface, so the internal lookup cannot
+// recursively invoke AAAA filtering. Future A-response policies (for example,
+// preferred IPv4 substitution) can implement this interface deliberately.
+type SupportingAResponseProcessor interface {
+	ApplySupportingA(ctx context.Context, request, response *dns.Msg) (*dns.Msg, error)
+}
+
 type Engine struct {
-	upstream         resolver.Resolver
-	logger           *slog.Logger
-	responsePolicies []ResponsePolicy
-	requestPolicies  []RequestPolicy
+	upstream           resolver.Resolver
+	logger             *slog.Logger
+	responsePolicies   []ResponsePolicy
+	responseProcessors []ResponseProcessor
+	requestPolicies    []RequestPolicy
 }
 
 func NewEngine(upstream resolver.Resolver, logger *slog.Logger, requestPolicies ...RequestPolicy) (*Engine, error) {
@@ -44,6 +67,20 @@ func NewEngine(upstream resolver.Resolver, logger *slog.Logger, requestPolicies 
 // policies and upstream request policies. Local response policies are checked
 // first and can short-circuit upstream resolution.
 func NewEngineWithPolicies(upstream resolver.Resolver, logger *slog.Logger, responsePolicies []ResponsePolicy, requestPolicies ...RequestPolicy) (*Engine, error) {
+	return NewEngineWithPipeline(upstream, logger, responsePolicies, nil, requestPolicies...)
+}
+
+// NewEngineWithPipeline constructs the DNS engine with local response
+// policies, post-upstream response processors, and upstream request policies.
+// Local response policies run first, request policies modify the upstream
+// request copy, and response processors run only after a valid upstream answer.
+func NewEngineWithPipeline(
+	upstream resolver.Resolver,
+	logger *slog.Logger,
+	responsePolicies []ResponsePolicy,
+	responseProcessors []ResponseProcessor,
+	requestPolicies ...RequestPolicy,
+) (*Engine, error) {
 	if upstream == nil {
 		return nil, fmt.Errorf("upstream resolver cannot be nil")
 	}
@@ -55,16 +92,22 @@ func NewEngineWithPolicies(upstream resolver.Resolver, logger *slog.Logger, resp
 			return nil, fmt.Errorf("DNS response policy at index %d cannot be nil", index)
 		}
 	}
+	for index, responseProcessor := range responseProcessors {
+		if responseProcessor == nil {
+			return nil, fmt.Errorf("DNS response processor at index %d cannot be nil", index)
+		}
+	}
 	for index, requestPolicy := range requestPolicies {
 		if requestPolicy == nil {
 			return nil, fmt.Errorf("DNS request policy at index %d cannot be nil", index)
 		}
 	}
 	return &Engine{
-		upstream:         upstream,
-		logger:           logger,
-		responsePolicies: append([]ResponsePolicy(nil), responsePolicies...),
-		requestPolicies:  append([]RequestPolicy(nil), requestPolicies...),
+		upstream:           upstream,
+		logger:             logger,
+		responsePolicies:   append([]ResponsePolicy(nil), responsePolicies...),
+		responseProcessors: append([]ResponseProcessor(nil), responseProcessors...),
+		requestPolicies:    append([]RequestPolicy(nil), requestPolicies...),
 	}, nil
 }
 
@@ -166,7 +209,110 @@ func (e *Engine) ProcessFromClient(ctx context.Context, request *dns.Msg, client
 		return errorResponse(request, dns.RcodeServerFailure)
 	}
 
+	for index, processor := range e.responseProcessors {
+		answersBefore := len(response.Answer)
+		processed, processErr := processor.Apply(ctx, request, response, func(lookupCtx context.Context, name string) (*dns.Msg, error) {
+			return e.resolveSupportingA(lookupCtx, upstreamRequest, name)
+		})
+		if processErr != nil {
+			e.logger.Error("DNS response processor failed",
+				"processor_index", index,
+				"name", question.Name,
+				"qtype", dns.TypeToString[question.Qtype],
+				"error", processErr,
+			)
+			return errorResponse(request, dns.RcodeServerFailure)
+		}
+		if err := validateUpstreamResponse(request, processed); err != nil {
+			e.logger.Error("DNS response processor returned an invalid response",
+				"processor_index", index,
+				"name", question.Name,
+				"qtype", dns.TypeToString[question.Qtype],
+				"error", err,
+			)
+			return errorResponse(request, dns.RcodeServerFailure)
+		}
+		if len(processed.Answer) < answersBefore {
+			e.logger.Debug("DNS response processor removed answer records",
+				"processor_index", index,
+				"name", question.Name,
+				"before", answersBefore,
+				"after", len(processed.Answer),
+			)
+		}
+		response = processed
+	}
+
 	return response
+}
+
+// resolveSupportingA performs an internal A lookup without re-entering the
+// client request/response pipeline. It reuses the already prepared upstream
+// request (including EDNS/ECS settings), checks local A response policies, and
+// otherwise invokes the upstream resolver directly. The general response
+// processor pipeline is not re-entered. Only processors that explicitly
+// implement SupportingAResponseProcessor are called, allowing safe A-only
+// transformations without recursively invoking AAAA filtering.
+func (e *Engine) resolveSupportingA(ctx context.Context, preparedRequest *dns.Msg, name string) (*dns.Msg, error) {
+	if ctx == nil {
+		return nil, fmt.Errorf("supporting A lookup context cannot be nil")
+	}
+	if preparedRequest == nil {
+		return nil, fmt.Errorf("prepared upstream request cannot be nil")
+	}
+	if !dns.IsFqdn(name) {
+		name = dns.Fqdn(name)
+	}
+
+	query := preparedRequest.Copy()
+	query.Id = dns.Id()
+	query.Question = []dns.Question{{Name: name, Qtype: dns.TypeA, Qclass: dns.ClassINET}}
+	query.Answer = nil
+	query.Ns = nil
+
+	for index, responsePolicy := range e.responsePolicies {
+		localResponse, matched, err := responsePolicy.Resolve(query)
+		if err != nil {
+			return nil, fmt.Errorf("supporting A local response policy %d: %w", index, err)
+		}
+		if !matched {
+			continue
+		}
+		if err := validateUpstreamResponse(query, localResponse); err != nil {
+			return nil, fmt.Errorf("supporting A local response policy %d returned invalid response: %w", index, err)
+		}
+		return localResponse, nil
+	}
+
+	response, err := e.upstream.Exchange(ctx, query)
+	if err != nil {
+		return nil, fmt.Errorf("upstream exchange: %w", err)
+	}
+	if err := validateUpstreamResponse(query, response); err != nil {
+		return nil, fmt.Errorf("validate upstream response: %w", err)
+	}
+
+	for index, processor := range e.responseProcessors {
+		supportingProcessor, ok := processor.(SupportingAResponseProcessor)
+		if !ok {
+			continue
+		}
+		processed, processErr := supportingProcessor.ApplySupportingA(ctx, query, response)
+		if processErr != nil {
+			return nil, fmt.Errorf("supporting A response processor %d: %w", index, processErr)
+		}
+		if err := validateUpstreamResponse(query, processed); err != nil {
+			return nil, fmt.Errorf("supporting A response processor %d returned invalid response: %w", index, err)
+		}
+		response = processed
+	}
+
+	e.logger.Debug("supporting A lookup completed",
+		"name", name,
+		"rcode", dns.RcodeToString[response.Rcode],
+		"answers", len(response.Answer),
+	)
+	return response, nil
 }
 
 // ServeDNS adapts the engine to miekg/dns. DoH applies its own configured

@@ -103,6 +103,14 @@ func Validate(cfg Config) error {
 		return fmt.Errorf("dns.policies.overrides.file cannot be empty when domain overrides are enabled")
 	}
 
+	ipv6Filter := cfg.DNS.Policies.IPv6Filter
+	if strings.ContainsRune(ipv6Filter.File, '\x00') {
+		return fmt.Errorf("dns.policies.ipv6_filter.file contains a NUL character")
+	}
+	if ipv6Filter.Enabled && strings.TrimSpace(ipv6Filter.File) == "" {
+		return fmt.Errorf("dns.policies.ipv6_filter.file cannot be empty when IPv6 filtering is enabled")
+	}
+
 	return nil
 }
 

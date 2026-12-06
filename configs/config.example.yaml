@@ -53,3 +53,10 @@ dns:
       # Exact-domain IPv4 A-record overrides. Disabled by default.
       enabled: false
       file: policies/overrides.json
+
+    ipv6_filter:
+      # Filters AAAA answers using IPv4, IPv6 and CNAME block rules.
+      # Supporting A queries are resolved internally without re-entering
+      # response processing. Disabled by default.
+      enabled: false
+      file: policies/ipv6_block.json
