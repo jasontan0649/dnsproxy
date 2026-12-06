@@ -16,18 +16,22 @@ type BuildInfo struct {
 	BuildTime string
 }
 
-// Application is the composition and lifecycle boundary. Phase 1 intentionally
-// starts no network listeners; DNS and administration services will be attached
-// here in later milestones.
+// Service is a long-running application component, such as the DNS server.
+type Service interface {
+	Run(context.Context) error
+}
+
+// Application is the composition and lifecycle boundary.
 type Application struct {
 	config     config.Config
 	configPath string
 	dataDir    string
 	build      BuildInfo
 	logger     *slog.Logger
+	service    Service
 }
 
-func New(cfg config.Config, configPath, dataDir string, build BuildInfo, logger *slog.Logger) (*Application, error) {
+func New(cfg config.Config, configPath, dataDir string, build BuildInfo, logger *slog.Logger, services ...Service) (*Application, error) {
 	if logger == nil {
 		return nil, fmt.Errorf("logger cannot be nil")
 	}
@@ -37,17 +41,31 @@ func New(cfg config.Config, configPath, dataDir string, build BuildInfo, logger 
 	if dataDir == "" {
 		return nil, fmt.Errorf("data directory cannot be empty")
 	}
+	if len(services) > 1 {
+		return nil, fmt.Errorf("at most one application service may be supplied")
+	}
+
+	var service Service
+	if len(services) == 1 {
+		service = services[0]
+		if service == nil {
+			return nil, fmt.Errorf("application service cannot be nil")
+		}
+	}
+
 	return &Application{
 		config:     cfg,
 		configPath: configPath,
 		dataDir:    dataDir,
 		build:      build,
 		logger:     logger,
+		service:    service,
 	}, nil
 }
 
-// Run creates the data directory, reports startup information, and waits for
-// cancellation. Network services will be started and stopped here in later phases.
+// Run creates the data directory, reports startup information, and runs the
+// injected long-running service. Phase 1 behaviour remains available when no
+// service is supplied.
 func (a *Application) Run(ctx context.Context) error {
 	if ctx == nil {
 		return fmt.Errorf("context cannot be nil")
@@ -65,8 +83,12 @@ func (a *Application) Run(ctx context.Context) error {
 		"config_file", a.configPath,
 		"data_dir", a.dataDir,
 	)
+	defer a.logger.Info("application shutdown")
+
+	if a.service != nil {
+		return a.service.Run(ctx)
+	}
 
 	<-ctx.Done()
-	a.logger.Info("application shutdown requested")
 	return nil
 }

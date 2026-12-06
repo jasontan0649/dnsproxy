@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/jasontan0649/dnsproxy/internal/config"
 )
@@ -53,5 +54,45 @@ func TestNewRejectsMissingDependencies(t *testing.T) {
 	}
 	if _, err := New(cfg, "config.yaml", "", BuildInfo{}, logger); err == nil {
 		t.Fatal("New() error = nil, want missing-data-dir error")
+	}
+}
+
+type testService struct {
+	started chan struct{}
+}
+
+func (s *testService) Run(ctx context.Context) error {
+	s.started <- struct{}{}
+	<-ctx.Done()
+	return nil
+}
+
+func TestRunInvokesInjectedService(t *testing.T) {
+	root := t.TempDir()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	service := &testService{started: make(chan struct{}, 1)}
+	application, err := New(config.Default(), filepath.Join(root, "config.yaml"), filepath.Join(root, "data"), BuildInfo{}, logger, service)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	result := make(chan error, 1)
+	go func() { result <- application.Run(ctx) }()
+
+	select {
+	case <-service.started:
+	case <-time.After(time.Second):
+		cancel()
+		t.Fatal("injected service was not started")
+	}
+	cancel()
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Run() did not stop after cancellation")
 	}
 }

@@ -1,10 +1,10 @@
-# DNS Proxy 2.0 - Phase 1 example configuration.
-# Copy this file to the platform configuration directory before deployment.
+# DNS Proxy 2.0 - Phase 2 example configuration.
+# Copy this file to config.local.yaml for local development.
 # Relative paths are resolved from the directory containing this YAML file.
 
 app:
   name: DNS Proxy 2.0
-  environment: production # development | test | production
+  environment: development # development | test | production
 
 logging:
   level: info               # debug | info | warn | error
@@ -16,3 +16,15 @@ paths:
   #   Windows: %ProgramData%\DNSProxy\data
   # For local development, you may use: ../.local-data
   data_dir: ""
+
+dns:
+  listen:
+    # The defaults intentionally bind only to loopback and use an unprivileged
+    # port. Change these deliberately when preparing a server deployment.
+    udp: "127.0.0.1:5353"
+    tcp: "127.0.0.1:5353"
+
+  upstream:
+    # RFC 8484 binary DNS message endpoint (not Google's JSON API).
+    url: "https://dns.google/dns-query"
+    timeout: 5s

@@ -21,3 +21,5 @@ configs/config.local.yaml
 .idea/
 .DS_Store
 Thumbs.db
+/configs/config.local.yaml
+/.local-data/

@@ -8,11 +8,14 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/jasontan0649/dnsproxy/internal/app"
 	"github.com/jasontan0649/dnsproxy/internal/config"
+	"github.com/jasontan0649/dnsproxy/internal/dnsserver"
 	"github.com/jasontan0649/dnsproxy/internal/logging"
 	"github.com/jasontan0649/dnsproxy/internal/platform"
+	"github.com/jasontan0649/dnsproxy/internal/resolver/doh"
 )
 
 // These linker-set metadata values are immutable during normal application
@@ -97,12 +100,35 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return fmt.Errorf("initialise logger: %w", err)
 	}
 
+	upstreamTimeout, err := time.ParseDuration(cfg.DNS.Upstream.Timeout)
+	if err != nil {
+		return fmt.Errorf("parse DNS upstream timeout: %w", err)
+	}
+	upstream, err := doh.NewGoogleDoH(cfg.DNS.Upstream.URL, upstreamTimeout)
+	if err != nil {
+		return fmt.Errorf("initialise Google DoH resolver: %w", err)
+	}
+	defer upstream.CloseIdleConnections()
+
+	engine, err := dnsserver.NewEngine(upstream, logger)
+	if err != nil {
+		return fmt.Errorf("initialise DNS engine: %w", err)
+	}
+	dnsService, err := dnsserver.NewServer(dnsserver.ServerConfig{
+		UDPAddress: cfg.DNS.Listen.UDP,
+		TCPAddress: cfg.DNS.Listen.TCP,
+	}, engine, logger)
+	if err != nil {
+		return fmt.Errorf("initialise DNS server: %w", err)
+	}
+
 	application, err := app.New(
 		cfg,
 		absoluteConfigPath,
 		dataDir,
 		app.BuildInfo{Version: version, Commit: commit, BuildTime: buildTime},
 		logger,
+		dnsService,
 	)
 	if err != nil {
 		return fmt.Errorf("initialise application: %w", err)
