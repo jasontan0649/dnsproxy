@@ -1,0 +1,23 @@
+# Build outputs
+/dist/
+/build/
+*.exe
+*.test
+
+# Local runtime/configuration data
+.local-data/
+.runtime-data/
+configs/config.local.yaml
+
+# TLS material and private keys
+*.key
+*.pem
+*.p12
+*.pfx
+/tls/
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

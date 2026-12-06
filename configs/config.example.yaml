@@ -1,0 +1,18 @@
+# DNS Proxy 2.0 - Phase 1 example configuration.
+# Copy this file to the platform configuration directory before deployment.
+# Relative paths are resolved from the directory containing this YAML file.
+
+app:
+  name: DNS Proxy 2.0
+  environment: production # development | test | production
+
+logging:
+  level: info               # debug | info | warn | error
+  format: text              # text | json
+
+paths:
+  # Empty selects the operating-system default:
+  #   Linux:   /var/lib/dnsproxy
+  #   Windows: %ProgramData%\DNSProxy\data
+  # For local development, you may use: ../.local-data
+  data_dir: ""
