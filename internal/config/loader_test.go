@@ -420,3 +420,54 @@ func TestLoadRejectsEnabledCloudflarePreferredWithoutAllowlistFile(t *testing.T)
 		t.Fatalf("Load() error = %v, want domains_file validation error", err)
 	}
 }
+
+func TestLoadAppliesAdminDefaults(t *testing.T) {
+	path := writeConfig(t, "app:\n  name: Test Proxy\n")
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Admin.Enabled {
+		t.Fatal("admin should be disabled by default")
+	}
+	if cfg.Admin.Listen != "127.0.0.1:8080" || cfg.Admin.TokenFile == "" {
+		t.Fatalf("admin defaults = %+v", cfg.Admin)
+	}
+}
+
+func TestLoadAcceptsLoopbackAdminWithTokenFile(t *testing.T) {
+	path := writeConfig(t, `admin:
+  enabled: true
+  listen: "127.0.0.1:8080"
+  token_file: ../.local-data/admin.token
+`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Admin.Enabled || cfg.Admin.Listen != "127.0.0.1:8080" {
+		t.Fatalf("admin config = %+v", cfg.Admin)
+	}
+}
+
+func TestLoadRejectsNonLoopbackAdminBind(t *testing.T) {
+	path := writeConfig(t, `admin:
+  enabled: true
+  listen: "0.0.0.0:8080"
+  token_file: ../.local-data/admin.token
+`)
+	if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "loopback") {
+		t.Fatalf("Load() error = %v, want loopback bind rejection", err)
+	}
+}
+
+func TestLoadRejectsEnabledAdminWithoutTokenFile(t *testing.T) {
+	path := writeConfig(t, `admin:
+  enabled: true
+  listen: "127.0.0.1:8080"
+  token_file: ""
+`)
+	if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "admin.token_file") {
+		t.Fatalf("Load() error = %v, want admin token file validation", err)
+	}
+}

@@ -80,3 +80,13 @@ dns:
       candidate_ips_file: policies/cloudflare-low-latency-ips.txt
       cloudflare_ranges_file: policies/cloudflare-ipv4-ranges.txt
       domains_file: policies/cloudflare-preferred-domains.json
+
+
+admin:
+  # Optional web administration. Bind only to loopback; use a trusted
+  # Tailscale Serve reverse proxy for remote access rather than exposing this
+  # HTTP listener directly. The token file must contain at least 32 random
+  # characters and should be stored outside the source repository.
+  enabled: false
+  listen: "127.0.0.1:8080"
+  token_file: ../.local-data/admin.token

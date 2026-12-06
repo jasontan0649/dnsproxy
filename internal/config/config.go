@@ -6,6 +6,16 @@ type Config struct {
 	Logging LoggingConfig `yaml:"logging"`
 	Paths   PathsConfig   `yaml:"paths"`
 	DNS     DNSConfig     `yaml:"dns"`
+	Admin   AdminConfig   `yaml:"admin"`
+}
+
+// AdminConfig controls the optional local web administration interface. It is
+// loopback-only by design; remote access should be provided through a trusted
+// overlay-network reverse proxy such as Tailscale Serve.
+type AdminConfig struct {
+	Enabled   bool   `yaml:"enabled"`
+	Listen    string `yaml:"listen"`
+	TokenFile string `yaml:"token_file"`
 }
 
 type AppConfig struct {
@@ -112,6 +122,11 @@ func Default() Config {
 		Logging: LoggingConfig{
 			Level:  "info",
 			Format: "text",
+		},
+		Admin: AdminConfig{
+			Enabled:   false,
+			Listen:    "127.0.0.1:8080",
+			TokenFile: "../.local-data/admin.token",
 		},
 		DNS: DNSConfig{
 			Listen: DNSListenConfig{

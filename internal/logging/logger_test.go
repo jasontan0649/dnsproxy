@@ -2,6 +2,7 @@ package logging
 
 import (
 	"bytes"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -41,5 +42,29 @@ func TestNewRejectsInvalidSettings(t *testing.T) {
 	}
 	if _, err := New("info", "text", nil); err == nil {
 		t.Fatal("New() error = nil, want nil-writer error")
+	}
+}
+
+func TestRingBufferRetainsNewestEntriesInOrder(t *testing.T) {
+	buffer := NewRingBuffer(3)
+	for _, line := range []string{"one\n", "two\n", "three\n", "four\n"} {
+		if _, err := buffer.Write([]byte(line)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := buffer.Recent(10)
+	want := []string{"two", "three", "four"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("Recent() = %#v, want %#v", got, want)
+	}
+}
+
+func TestRingBufferRecentLimit(t *testing.T) {
+	buffer := NewRingBuffer(5)
+	_, _ = buffer.Write([]byte("one\ntwo\nthree\n"))
+	got := buffer.Recent(2)
+	want := []string{"two", "three"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("Recent(2) = %#v, want %#v", got, want)
 	}
 }

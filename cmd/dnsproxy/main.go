@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	adminserver "github.com/jasontan0649/dnsproxy/internal/admin"
 	"github.com/jasontan0649/dnsproxy/internal/app"
 	"github.com/jasontan0649/dnsproxy/internal/config"
 	"github.com/jasontan0649/dnsproxy/internal/dnsserver"
@@ -156,6 +157,13 @@ func run(args []string, stdout, stderr io.Writer) error {
 		}
 	}
 
+	if cfg.Admin.Enabled {
+		tokenPath := resolveConfigRelativePath(absoluteConfigPath, cfg.Admin.TokenFile)
+		if err := adminserver.ValidateTokenFile(tokenPath); err != nil {
+			return fmt.Errorf("validate administration token: %w", err)
+		}
+	}
+
 	if *checkConfig {
 		_, err := fmt.Fprintf(stdout, "Configuration is valid: %s\n", absoluteConfigPath)
 		return err
@@ -174,7 +182,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return fmt.Errorf("resolve data directory: %w", err)
 	}
 
-	logger, err := logging.New(cfg.Logging.Level, cfg.Logging.Format, os.Stdout)
+	logBuffer := logging.NewRingBuffer(200)
+	logger, err := logging.New(cfg.Logging.Level, cfg.Logging.Format, io.MultiWriter(os.Stdout, logBuffer))
 	if err != nil {
 		return fmt.Errorf("initialise logger: %w", err)
 	}
@@ -291,13 +300,52 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return fmt.Errorf("initialise DNS server: %w", err)
 	}
 
+	buildInfo := app.BuildInfo{Version: version, Commit: commit, BuildTime: buildTime}
+	services := []app.Service{dnsService}
+	if cfg.Admin.Enabled {
+		tokenPath := resolveConfigRelativePath(absoluteConfigPath, cfg.Admin.TokenFile)
+		adminService, adminErr := adminserver.NewServer(adminserver.ServerOptions{
+			ListenAddress: cfg.Admin.Listen,
+			TokenFile:     tokenPath,
+			ConfigPath:    absoluteConfigPath,
+			PolicyConfig:  cfg,
+			Config: adminserver.RuntimeConfig{
+				Name: cfg.App.Name, Environment: cfg.App.Environment,
+				UDPAddress: cfg.DNS.Listen.UDP, TCPAddress: cfg.DNS.Listen.TCP,
+				DoTEnabled: cfg.DNS.DoT.Enabled, DoTAddress: cfg.DNS.DoT.ListenAddress,
+				UpstreamURL:          cfg.DNS.Upstream.URL,
+				EDNSEnabled:          cfg.DNS.Policies.EDNS.Enabled,
+				ECSEnabled:           cfg.DNS.Policies.ECS.Enabled,
+				OverridesEnabled:     cfg.DNS.Policies.Overrides.Enabled,
+				IPv6FilterEnabled:    cfg.DNS.Policies.IPv6Filter.Enabled,
+				CloudflareEnabled:    cfg.DNS.Policies.CloudflarePreferred.Enabled,
+				CloudflareAllDomains: cfg.DNS.Policies.CloudflarePreferred.AllDomains,
+			},
+			Build:  adminserver.BuildInfo{Version: version, Commit: commit, BuildTime: buildTime},
+			Logger: logger,
+			Logs:   logBuffer,
+		})
+		if adminErr != nil {
+			return fmt.Errorf("initialise administration server: %w", adminErr)
+		}
+		services = append(services, adminService)
+		logger.Info("administration interface configured", "listen", cfg.Admin.Listen)
+	} else {
+		logger.Info("administration interface disabled")
+	}
+
+	service, err := app.NewGroup(services...)
+	if err != nil {
+		return fmt.Errorf("initialise application services: %w", err)
+	}
+
 	application, err := app.New(
 		cfg,
 		absoluteConfigPath,
 		dataDir,
-		app.BuildInfo{Version: version, Commit: commit, BuildTime: buildTime},
+		buildInfo,
 		logger,
-		dnsService,
+		service,
 	)
 	if err != nil {
 		return fmt.Errorf("initialise application: %w", err)

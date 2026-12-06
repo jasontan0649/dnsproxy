@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DNS Proxy 2.0 Administration</title>
+  <link rel="stylesheet" href="/assets/app.css">
+  <script defer src="/assets/app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <p class="eyebrow">DNS PROXY 2.0</p>
+      <h1>Administration</h1>
+    </div>
+    <span id="connection-state" class="pill pill-muted">Not connected</span>
+  </header>
+
+  <main class="layout">
+    <section class="panel auth-panel" aria-labelledby="auth-heading">
+      <div class="panel-heading">
+        <div>
+          <p class="eyebrow">ACCESS CONTROL</p>
+          <h2 id="auth-heading">Connect to your instance</h2>
+        </div>
+      </div>
+      <p class="muted">Enter the bearer token from your local admin token file. The token is kept in memory only and is not saved in this browser.</p>
+      <form id="auth-form" class="auth-form">
+        <label for="token">Admin token</label>
+        <input id="token" name="token" type="password" autocomplete="off" spellcheck="false" required>
+        <button type="submit">Connect</button>
+        <button id="disconnect" type="button" class="button-secondary" disabled>Disconnect</button>
+      </form>
+      <p id="auth-message" class="message" role="status"></p>
+    </section>
+
+    <section class="panel" aria-labelledby="status-heading">
+      <div class="panel-heading">
+        <div>
+          <p class="eyebrow">RUNTIME</p>
+          <h2 id="status-heading">Instance status</h2>
+        </div>
+        <button id="refresh-status" class="button-secondary" type="button" disabled>Refresh</button>
+      </div>
+      <div id="status-grid" class="status-grid">
+        <p class="muted">Connect to load runtime status.</p>
+      </div>
+    </section>
+
+    <section class="panel" aria-labelledby="logs-heading">
+      <div class="panel-heading">
+        <div>
+          <p class="eyebrow">DIAGNOSTICS</p>
+          <h2 id="logs-heading">Recent application logs</h2>
+        </div>
+        <button id="refresh-logs" class="button-secondary" type="button" disabled>Refresh logs</button>
+      </div>
+      <p class="muted">Most recent in-memory log entries. The buffer is bounded and is cleared when DNS Proxy restarts.</p>
+      <pre id="log-output" class="log-output">Connect to view recent logs.</pre>
+    </section>
+
+    <section class="panel policy-panel" aria-labelledby="policy-heading">
+      <div class="panel-heading">
+        <div>
+          <p class="eyebrow">POLICY FILES</p>
+          <h2 id="policy-heading">Configuration editor</h2>
+        </div>
+        <span id="restart-note" class="pill pill-warn">Changes require restart</span>
+      </div>
+      <p class="muted">Edit the supported policy files below. Each save is validated and written safely. The running DNS engine uses startup snapshots, so restart DNS Proxy after saving to activate changes.</p>
+      <div class="editor-controls">
+        <label for="policy-select">Policy document</label>
+        <select id="policy-select" disabled>
+          <option value="">Connect to load policies</option>
+        </select>
+        <button id="load-policy" class="button-secondary" type="button" disabled>Load</button>
+      </div>
+      <p id="policy-description" class="muted"></p>
+      <label for="policy-content">Document contents</label>
+      <textarea id="policy-content" rows="18" spellcheck="false" disabled placeholder="Select a policy document to edit."></textarea>
+      <div class="editor-footer">
+        <p id="policy-message" class="message" role="status"></p>
+        <button id="save-policy" type="button" disabled>Validate and save</button>
+      </div>
+    </section>
+
+    <section class="panel notice-panel">
+      <h2>Security notes</h2>
+      <ul>
+        <li>The administration listener binds to loopback only.</li>
+        <li>Do not expose this HTTP listener directly to the public Internet.</li>
+        <li>For remote access, use a trusted overlay-network HTTPS reverse proxy such as Tailscale Serve.</li>
+        <li>Never commit the admin token or private TLS material to Git.</li>
+        <li>Policy edits require an application restart; they do not hot-reload.</li>
+      </ul>
+    </section>
+  </main>
+  <footer>DNS Proxy 2.0 · Local administration interface</footer>
+</body>
+</html>

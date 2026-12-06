@@ -38,6 +38,29 @@ func Validate(cfg Config) error {
 		return fmt.Errorf("paths.data_dir contains a NUL character")
 	}
 
+	admin := cfg.Admin
+	if strings.ContainsRune(admin.Listen, '\x00') || strings.ContainsRune(admin.TokenFile, '\x00') {
+		return fmt.Errorf("admin settings contain a NUL character")
+	}
+	if admin.Enabled {
+		if err := validateListenAddress("admin.listen", admin.Listen); err != nil {
+			return err
+		}
+		_, adminPortText, _ := net.SplitHostPort(admin.Listen)
+		adminPort, portErr := strconv.Atoi(adminPortText)
+		if portErr != nil || adminPort < 1 || adminPort > 65535 {
+			return fmt.Errorf("admin.listen port must be between 1 and 65535")
+		}
+		host, _, _ := net.SplitHostPort(admin.Listen)
+		ip := net.ParseIP(strings.Trim(host, "[]"))
+		if ip == nil || !ip.IsLoopback() {
+			return fmt.Errorf("admin.listen must bind to a literal loopback IP address; use a trusted reverse proxy for remote access")
+		}
+		if strings.TrimSpace(admin.TokenFile) == "" {
+			return fmt.Errorf("admin.token_file cannot be empty when administration is enabled")
+		}
+	}
+
 	if err := validateListenAddress("dns.listen.udp", cfg.DNS.Listen.UDP); err != nil {
 		return err
 	}

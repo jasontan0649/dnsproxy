@@ -408,3 +408,36 @@ UDP, TCP, and DoT listeners are all bound before startup is reported. Context
 cancellation shuts down every configured listener using the same bounded
 shutdown deadline. DoT uses the same DNS handler, response policies, and Google
 DoH resolver as the other inbound transports.
+
+## Web administration (Phase 8)
+
+The optional web administration interface is disabled by default. It binds to
+loopback only and requires a bearer token stored in a local file.
+
+1. Generate a token from the repository root:
+
+   ```powershell
+   .\scripts\generate-admin-token.ps1
+   ```
+
+2. Enable the local administration listener in `config.local.yaml`:
+
+   ```yaml
+   admin:
+     enabled: true
+     listen: "127.0.0.1:8080"
+     token_file: ../.local-data/admin.token
+   ```
+
+3. Start DNS Proxy and open `http://127.0.0.1:8080/` in a browser.
+4. Obtain the token locally with `Get-Content .\\.local-data\\admin.token` and enter it in the page.
+
+The browser keeps the token in memory only. The API uses bearer-token
+authentication, same-origin checks for writes, restrictive security headers,
+fixed policy-document identifiers, validation before writes, and atomic file
+replacement. Policy changes are persisted but require restarting DNS Proxy;
+the running engine uses immutable startup policy snapshots.
+
+The admin HTTP listener rejects non-loopback bind addresses. For remote access,
+keep it on loopback and put a trusted authenticated overlay-network HTTPS proxy
+in front of it. Do not expose the admin HTTP listener directly to the Internet.

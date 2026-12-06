@@ -1,0 +1,57 @@
+:root {
+  color-scheme: light dark;
+  font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  background: #101820;
+  color: #e8eef2;
+  font-synthesis: none;
+}
+* { box-sizing: border-box; }
+body { margin: 0; min-height: 100vh; background: radial-gradient(circle at 12% 0%, #20384b 0, transparent 34rem), #101820; }
+.topbar { display: flex; align-items: center; justify-content: space-between; padding: 2rem max(1.25rem, calc((100vw - 1100px) / 2)); border-bottom: 1px solid #30414d; background: rgba(12, 20, 27, .82); }
+h1, h2, p { margin-top: 0; }
+h1 { margin-bottom: 0; font-size: clamp(1.55rem, 4vw, 2.1rem); letter-spacing: -.035em; }
+h2 { margin-bottom: 0; font-size: 1.18rem; }
+.eyebrow { margin-bottom: .35rem; color: #7ec8d5; font-size: .7rem; font-weight: 750; letter-spacing: .13em; }
+.layout { width: min(1100px, calc(100% - 2rem)); margin: 1.5rem auto 3rem; display: grid; gap: 1rem; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.panel { min-width: 0; padding: 1.35rem; border: 1px solid #344752; border-radius: 15px; background: rgba(22, 35, 44, .94); box-shadow: 0 18px 45px rgba(0,0,0,.16); }
+.auth-panel, .policy-panel, .notice-panel { grid-column: 1 / -1; }
+.panel-heading { display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin-bottom: 1rem; }
+.muted { color: #a5b5bf; line-height: 1.55; font-size: .92rem; }
+.pill { display: inline-flex; align-items: center; border-radius: 999px; padding: .35rem .7rem; font-size: .75rem; font-weight: 700; white-space: nowrap; }
+.pill-muted { background: #2c3c46; color: #c2d0d7; }
+.pill-ok { background: #174d3c; color: #a6f0cf; }
+.pill-warn { background: #4d3d1d; color: #f3d99a; }
+.auth-form { display: grid; grid-template-columns: 1fr auto auto; align-items: end; gap: .65rem; }
+.auth-form label { grid-column: 1 / -1; }
+label { display: block; margin-bottom: .4rem; color: #c8d5dc; font-size: .83rem; font-weight: 650; }
+input, select, textarea { width: 100%; color: #e8eef2; background: #0d151b; border: 1px solid #425763; border-radius: 8px; padding: .75rem .8rem; font: inherit; }
+textarea { min-height: 260px; resize: vertical; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: .85rem; line-height: 1.5; tab-size: 2; }
+input:focus, select:focus, textarea:focus { outline: 2px solid #50b8c9; outline-offset: 1px; }
+button { border: 1px solid #57bdce; border-radius: 8px; padding: .72rem 1rem; background: #147b8b; color: white; font: inherit; font-weight: 700; cursor: pointer; }
+button:hover:not(:disabled) { background: #1994a5; }
+button:disabled, input:disabled, select:disabled, textarea:disabled { opacity: .48; cursor: not-allowed; }
+.button-secondary { border-color: #516672; background: #293b46; color: #e4edf1; }
+.button-secondary:hover:not(:disabled) { background: #354c59; }
+.message { min-height: 1.2rem; margin: .7rem 0 0; color: #a5b5bf; font-size: .85rem; }
+.message.error { color: #ffaaa5; }
+.message.success { color: #8ee0b8; }
+.status-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .75rem; }
+.status-card { padding: .85rem; border: 1px solid #354954; border-radius: 9px; background: #172630; }
+.status-card .key { color: #91a6b1; font-size: .74rem; text-transform: uppercase; letter-spacing: .06em; }
+.status-card .value { margin-top: .3rem; overflow-wrap: anywhere; font-weight: 650; }
+.editor-controls { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .65rem; align-items: end; }
+.editor-controls label { grid-column: 1 / -1; margin-bottom: -.3rem; }
+.editor-footer { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
+.editor-footer .message { flex: 1; }
+.notice-panel ul { margin-bottom: 0; padding-left: 1.2rem; color: #b7c5cc; line-height: 1.8; font-size: .9rem; }
+footer { padding: 0 1rem 2rem; color: #728793; text-align: center; font-size: .8rem; }
+@media (max-width: 700px) {
+  .layout { grid-template-columns: 1fr; }
+  .panel, .auth-panel, .policy-panel, .notice-panel { grid-column: 1; }
+  .auth-form { grid-template-columns: 1fr 1fr; }
+  .auth-form input { grid-column: 1 / -1; }
+  .status-grid { grid-template-columns: 1fr; }
+  .editor-footer { align-items: stretch; flex-direction: column; }
+}
+
+.log-output { max-height: 360px; overflow: auto; margin: 0; padding: .9rem; border: 1px solid #354954; border-radius: 9px; background: #0a1116; color: #c4d4dc; font: .76rem/1.6 ui-monospace, SFMono-Regular, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }

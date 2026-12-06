@@ -244,3 +244,20 @@ depend on file order. The processor also implements the engine's explicit
 supporting-A hook, allowing Phase 5's internal A lookup to use the same mapping
 without recursively running the IPv6 filter. No health check or failover is
 performed.
+
+
+## Administration service (Phase 8)
+
+The optional administration HTTP service is composed beside the DNS listener
+using `app.Group`. It is disabled by default and accepts loopback listen
+addresses only. Authentication uses a bearer token read once from a local
+secret file; the token is never returned by the API. Remote access should be
+provided through a trusted overlay-network reverse proxy, not by binding the
+HTTP service to a public interface.
+
+The frontend is embedded in the executable. The API exposes runtime status, a
+bounded in-memory diagnostic log view, and a fixed allowlist of policy document
+identifiers. Policy writes are validated using the existing policy loaders and
+atomically persisted through `internal/storage`. The DNS engine continues to
+use immutable startup policy snapshots, so saved documents require an
+application restart before they affect DNS request processing.
