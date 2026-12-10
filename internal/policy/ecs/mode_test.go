@@ -11,14 +11,14 @@ import (
 func newModeTestPolicy(t *testing.T, mode ClientSubnetMode, trusted []string) *Policy {
 	t.Helper()
 	policy, err := NewPolicyWithOptions(
-		"default",
+		"legacy-test",
 		map[string]Profile{
-			"default": {OptimizationProfile: "balanced", SourceScope: 0},
+			"legacy-test": {OptimizationProfile: "legacy-test-optimization", SourceScope: 0},
 		},
 		map[string]OptimizationProfile{
-			"balanced": {IPv4Prefix: 24, IPv6Prefix: 64},
+			"legacy-test-optimization": {IPv4Prefix: 24, IPv6Prefix: 64},
 		},
-		nil,
+		[]DomainRule{{Domain: "google.com", Match: "exact", Profile: "legacy-test"}},
 		PolicyOptions{ClientSubnetMode: mode, TrustedClientCIDRs: trusted},
 	)
 	if err != nil {
@@ -88,6 +88,23 @@ func TestRequestModeWithTrustedClientAndNoECSDoesNotInventSubnet(t *testing.T) {
 	}
 }
 
+func TestRequestModeDoesNotForwardClientECSForUnmappedDomain(t *testing.T) {
+	policy, err := NewPolicyWithOptions("", nil, nil, nil, PolicyOptions{
+		ClientSubnetMode: ModeRequest, TrustedClientCIDRs: []string{"127.0.0.1/32"},
+	})
+	if err != nil {
+		t.Fatalf("NewPolicyWithOptions() error = %v", err)
+	}
+	request := requestWithECS("1.2.3.4", 32)
+	request.Question[0].Name = "unmapped.example."
+	if err := policy.Apply(request, netip.MustParseAddr("127.0.0.1")); err != nil {
+		t.Fatalf("Apply() error = %v", err)
+	}
+	if got := len(subnetOptions(request)); got != 0 {
+		t.Fatalf("unmapped request forwarded %d ECS options, want 0", got)
+	}
+}
+
 func TestDisabledModeStripsClientSuppliedECS(t *testing.T) {
 	policy := NewDisabledPolicy()
 	request := requestWithECS("1.2.3.4", 32)
@@ -102,9 +119,9 @@ func TestDisabledModeStripsClientSuppliedECS(t *testing.T) {
 
 func TestRequestModeRejectsMissingTrustList(t *testing.T) {
 	_, err := NewPolicyWithOptions(
-		"default",
-		map[string]Profile{"default": {OptimizationProfile: "balanced"}},
-		map[string]OptimizationProfile{"balanced": {IPv4Prefix: 24, IPv6Prefix: 64}},
+		"",
+		map[string]Profile(nil),
+		map[string]OptimizationProfile(nil),
 		nil,
 		PolicyOptions{ClientSubnetMode: ModeRequest},
 	)

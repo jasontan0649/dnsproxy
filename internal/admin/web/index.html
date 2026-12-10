@@ -3,98 +3,106 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>DNS Proxy 2.0 Administration</title>
+  <meta name="color-scheme" content="dark">
+  <title>DNS Proxy 2.0 — Administration</title>
   <link rel="stylesheet" href="/assets/app.css">
   <script defer src="/assets/app.js"></script>
 </head>
 <body>
   <header class="topbar">
-    <div>
-      <p class="eyebrow">DNS PROXY 2.0</p>
-      <h1>Administration</h1>
+    <a class="brand" href="#overview" aria-label="DNS Proxy administration home">
+      <span class="brand-mark" aria-hidden="true">DP</span>
+      <span class="brand-copy"><strong>DNS Proxy</strong><small>Version 2.0</small></span>
+    </a>
+    <div class="topbar-right">
+      <span id="connection-state" class="pill pill-muted"><span class="status-dot"></span> Not connected</span>
+      <button id="disconnect" class="button-quiet" type="button" disabled>Disconnect</button>
     </div>
-    <span id="connection-state" class="pill pill-muted">Not connected</span>
   </header>
 
-  <main class="layout">
-    <section class="panel auth-panel" aria-labelledby="auth-heading">
-      <div class="panel-heading">
-        <div>
-          <p class="eyebrow">ACCESS CONTROL</p>
-          <h2 id="auth-heading">Connect to your instance</h2>
-        </div>
+  <main class="shell">
+    <aside class="sidebar" aria-label="Administration navigation">
+      <p class="nav-label">WORKSPACE</p>
+      <button class="nav-item is-active" type="button" data-view="overview"><span class="nav-icon">◫</span> Overview</button>
+      <button class="nav-item" type="button" data-view="services"><span class="nav-icon">▤</span> DNS services</button>
+      <p class="nav-label policy-nav-label">POLICY MANAGEMENT</p>
+      <nav id="policy-nav" class="policy-nav" aria-label="Policy editors">
+        <p class="nav-hint">Connect to load policy editors.</p>
+      </nav>
+      <p class="nav-label">SYSTEM</p>
+      <button class="nav-item" type="button" data-view="logs"><span class="nav-icon">≋</span> Diagnostics & logs</button>
+      <div class="sidebar-foot">
+        <span class="sidebar-foot-dot"></span>
+        <span>Local administration</span>
       </div>
-      <p class="muted">Enter the bearer token from your local admin token file. The token is kept in memory only and is not saved in this browser.</p>
-      <form id="auth-form" class="auth-form">
-        <label for="token">Admin token</label>
-        <input id="token" name="token" type="password" autocomplete="off" spellcheck="false" required>
-        <button type="submit">Connect</button>
-        <button id="disconnect" type="button" class="button-secondary" disabled>Disconnect</button>
-      </form>
-      <p id="auth-message" class="message" role="status"></p>
-    </section>
+    </aside>
 
-    <section class="panel" aria-labelledby="status-heading">
-      <div class="panel-heading">
-        <div>
-          <p class="eyebrow">RUNTIME</p>
-          <h2 id="status-heading">Instance status</h2>
+    <section class="main-content">
+      <section id="auth-panel" class="auth-panel panel" aria-labelledby="auth-heading">
+        <div class="auth-art" aria-hidden="true"><div class="auth-orbit orbit-one"></div><div class="auth-orbit orbit-two"></div><div class="auth-symbol">⌘</div></div>
+        <div class="auth-copy">
+          <p class="eyebrow">SECURE LOCAL ACCESS</p>
+          <h1 id="auth-heading">Connect to your DNS Proxy</h1>
+          <p class="muted">Enter the bearer token generated on this machine. Your token stays in memory only and is not saved in this browser.</p>
+          <form id="auth-form" class="auth-form">
+            <label for="token">Administration token</label>
+            <div class="token-field"><input id="token" name="token" type="password" autocomplete="off" spellcheck="false" required placeholder="Paste your local admin token"><button id="toggle-token" class="icon-button" type="button" aria-label="Show token">Show</button></div>
+            <button type="submit" class="button-primary">Connect securely <span aria-hidden="true">→</span></button>
+          </form>
+          <p id="auth-message" class="message" role="status" aria-live="polite"></p>
         </div>
-        <button id="refresh-status" class="button-secondary" type="button" disabled>Refresh</button>
-      </div>
-      <div id="status-grid" class="status-grid">
-        <p class="muted">Connect to load runtime status.</p>
-      </div>
-    </section>
+      </section>
 
-    <section class="panel" aria-labelledby="logs-heading">
-      <div class="panel-heading">
-        <div>
-          <p class="eyebrow">DIAGNOSTICS</p>
-          <h2 id="logs-heading">Recent application logs</h2>
-        </div>
-        <button id="refresh-logs" class="button-secondary" type="button" disabled>Refresh logs</button>
-      </div>
-      <p class="muted">Most recent in-memory log entries. The buffer is bounded and is cleared when DNS Proxy restarts.</p>
-      <pre id="log-output" class="log-output">Connect to view recent logs.</pre>
-    </section>
+      <div id="workspace" hidden>
+        <section id="view-overview" class="view" aria-labelledby="overview-heading">
+          <div class="page-heading">
+            <div><p class="eyebrow">WORKSPACE</p><h1 id="overview-heading">Overview</h1><p class="page-subtitle">A live snapshot of your DNS Proxy instance.</p></div>
+            <button id="refresh-status" class="button-secondary" type="button" disabled><span aria-hidden="true">↻</span> Refresh status</button>
+          </div>
+          <div id="status-grid" class="status-grid"><div class="empty-state">Connect to load runtime status.</div></div>
+          <div class="overview-lower">
+            <section class="panel info-panel"><div class="panel-title-row"><div><p class="eyebrow">POLICY WORKSPACE</p><h2>Manage your DNS behaviour</h2></div><span class="icon-tile">⚙</span></div><p class="muted">Use the policy editors in the sidebar to manage overrides, ECS, filtering rules and preferred Cloudflare addresses.</p><p class="inline-note"><span class="note-dot"></span> Policy changes currently require an application restart.</p></section>
+            <section class="panel info-panel"><div class="panel-title-row"><div><p class="eyebrow">QUICK ACCESS</p><h2>System diagnostics</h2></div><span class="icon-tile">≋</span></div><p class="muted">Review recent application events and listener messages when troubleshooting DNS behaviour.</p><button class="text-button" type="button" data-view="logs">Open diagnostics <span aria-hidden="true">→</span></button></section>
+          </div>
+        </section>
 
-    <section class="panel policy-panel" aria-labelledby="policy-heading">
-      <div class="panel-heading">
-        <div>
-          <p class="eyebrow">POLICY FILES</p>
-          <h2 id="policy-heading">Configuration editor</h2>
-        </div>
-        <span id="restart-note" class="pill pill-warn">Changes require restart</span>
-      </div>
-      <p class="muted">Edit the supported policy files below. Each save is validated and written safely. The running DNS engine uses startup snapshots, so restart DNS Proxy after saving to activate changes.</p>
-      <div class="editor-controls">
-        <label for="policy-select">Policy document</label>
-        <select id="policy-select" disabled>
-          <option value="">Connect to load policies</option>
-        </select>
-        <button id="load-policy" class="button-secondary" type="button" disabled>Load</button>
-      </div>
-      <p id="policy-description" class="muted"></p>
-      <label for="policy-content">Document contents</label>
-      <textarea id="policy-content" rows="18" spellcheck="false" disabled placeholder="Select a policy document to edit."></textarea>
-      <div class="editor-footer">
-        <p id="policy-message" class="message" role="status"></p>
-        <button id="save-policy" type="button" disabled>Validate and save</button>
-      </div>
-    </section>
+        <section id="view-services" class="view" hidden aria-labelledby="services-heading">
+          <div class="page-heading"><div><p class="eyebrow">RUNTIME</p><h1 id="services-heading">DNS services</h1><p class="page-subtitle">Listener and upstream configuration reported by this process.</p></div><button class="button-secondary" type="button" data-refresh-status>↻ Refresh</button></div>
+          <div id="service-grid" class="status-grid"></div>
+          <section class="panel info-panel"><h2>Transport overview</h2><p class="muted">UDP and TCP use conventional DNS between clients and this proxy. Optional inbound DoT uses TLS. The configured upstream resolver remains DNS over HTTPS.</p></section>
+        </section>
 
-    <section class="panel notice-panel">
-      <h2>Security notes</h2>
-      <ul>
-        <li>The administration listener binds to loopback only.</li>
-        <li>Do not expose this HTTP listener directly to the public Internet.</li>
-        <li>For remote access, use a trusted overlay-network HTTPS reverse proxy such as Tailscale Serve.</li>
-        <li>Never commit the admin token or private TLS material to Git.</li>
-        <li>Policy edits require an application restart; they do not hot-reload.</li>
-      </ul>
+        <section id="view-policy" class="view" hidden aria-labelledby="policy-heading">
+          <div class="page-heading policy-page-heading">
+            <div><p class="eyebrow">POLICY MANAGEMENT</p><h1 id="policy-heading">Policy editor</h1><p id="policy-description" class="page-subtitle">Choose a policy to configure its settings.</p></div>
+            <span id="restart-note" class="pill pill-warn">Restart required after save</span>
+          </div>
+          <div class="policy-workbench">
+            <section class="panel editor-panel">
+              <div class="editor-heading"><div><p class="eyebrow">CONFIGURATION</p><h2 id="editor-title">Select a policy</h2></div><span id="editor-format" class="format-tag">—</span></div>
+              <div id="editor-help" class="editor-help">Select a policy from the left navigation to open its dedicated editor.</div>
+              <div id="policy-editor" class="policy-editor" aria-live="polite"><div class="empty-state">No policy selected.</div></div>
+              <div class="editor-actions">
+                <div class="editor-action-status"><span id="dirty-indicator" class="dirty-indicator"></span><p id="policy-message" class="message" role="status" aria-live="polite">Changes are not saved until you select Save changes.</p></div>
+                <div class="editor-buttons"><button id="preview-policy" class="button-secondary" type="button" disabled>Preview document</button><button id="discard-policy" class="button-secondary" type="button" disabled>Discard</button><button id="save-policy" class="button-primary" type="button" disabled>Validate & save</button></div>
+              </div>
+              <details id="document-preview" class="document-preview" hidden><summary>Generated policy document</summary><pre id="preview-content"></pre></details>
+            </section>
+            <aside class="policy-aside">
+              <section class="panel aside-card"><span class="aside-icon">✓</span><h3>Validated before saving</h3><p class="muted">The server validates the complete policy document. Invalid content is rejected.</p></section>
+              <section class="panel aside-card"><span class="aside-icon">↻</span><h3>Restart to activate</h3><p class="muted">A successful save updates the policy file. The running DNS engine continues using its startup snapshot until restarted.</p></section>
+              <section class="panel aside-card"><span class="aside-icon">i</span><h3>Advanced format</h3><p class="muted">The editor generates the existing JSON or text format expected by DNS Proxy. You do not need to edit raw JSON manually.</p></section>
+            </aside>
+          </div>
+        </section>
+
+        <section id="view-logs" class="view" hidden aria-labelledby="logs-heading">
+          <div class="page-heading"><div><p class="eyebrow">DIAGNOSTICS</p><h1 id="logs-heading">Diagnostics & logs</h1><p class="page-subtitle">Recent structured log events held in the in-memory buffer.</p></div><button id="refresh-logs" class="button-secondary" type="button" disabled>↻ Refresh logs</button></div>
+          <section class="panel logs-panel"><div class="panel-title-row"><div><h2>Recent application logs</h2><p class="muted">The buffer is bounded and is cleared when DNS Proxy restarts.</p></div><span class="format-tag">LIVE BUFFER</span></div><pre id="log-output" class="log-output">Connect to view recent logs.</pre></section>
+        </section>
+      </div>
     </section>
   </main>
-  <footer>DNS Proxy 2.0 · Local administration interface</footer>
+  <footer>DNS Proxy 2.0 <span>·</span> Local administration interface</footer>
 </body>
 </html>

@@ -26,3 +26,6 @@ Thumbs.db
 
 /configs/policies/cloudflare-low-latency-ips.txt
 /configs/policies/cloudflare-preferred-domains.json
+
+# Local administration secrets
+/.local-data/admin.token

@@ -11,11 +11,9 @@ import (
 	"github.com/miekg/dns"
 )
 
-// Policy applies a trusted client-derived EDNS Client Subnet option to an
-// upstream DNS request. It is immutable after construction and safe for
-// concurrent use by the UDP and TCP handlers.
+// Policy applies EDNS Client Subnet only to explicitly mapped domains. It is
+// immutable and safe for concurrent use by DNS handlers.
 type Policy struct {
-	defaultProfile string
 	profiles       map[string]Profile
 	optimizations  map[string]OptimizationProfile
 	rules          []normalizedRule
@@ -24,9 +22,12 @@ type Policy struct {
 }
 
 type normalizedRule struct {
-	domain  string
-	match   string
-	profile string
+	domain       string
+	match        string
+	profile      string
+	profileType  string
+	sourceIP     netip.Addr
+	sourcePrefix uint8
 }
 
 type incomingSubnetLimit struct {
@@ -37,9 +38,11 @@ type incomingSubnetLimit struct {
 }
 
 // NewPolicy validates the profile catalogue and domain rules, then constructs
-// an immutable ECS policy. Profile names are case-insensitive.
-func NewPolicy(defaultProfile string, profiles map[string]Profile, optimizations map[string]OptimizationProfile, rules []DomainRule) (*Policy, error) {
-	return NewPolicyWithOptions(defaultProfile, profiles, optimizations, rules, PolicyOptions{ClientSubnetMode: ModePeer})
+// an immutable ECS policy. Profile names are case-insensitive. The first
+// argument is retained for source compatibility and is intentionally ignored:
+// ECS is never selected by a default profile.
+func NewPolicy(_ string, profiles map[string]Profile, optimizations map[string]OptimizationProfile, rules []DomainRule) (*Policy, error) {
+	return NewPolicyWithOptions("", profiles, optimizations, rules, PolicyOptions{ClientSubnetMode: ModePeer})
 }
 
 // NewDisabledPolicy removes any client-supplied ECS option and never injects
@@ -49,8 +52,7 @@ func NewDisabledPolicy() *Policy {
 	return &Policy{mode: ModeDisabled}
 }
 
-func NewPolicyWithOptions(defaultProfile string, profiles map[string]Profile, optimizations map[string]OptimizationProfile, rules []DomainRule, options PolicyOptions) (*Policy, error) {
-	defaultProfile = normalizeName(defaultProfile)
+func NewPolicyWithOptions(_ string, profiles map[string]Profile, optimizations map[string]OptimizationProfile, rules []DomainRule, options PolicyOptions) (*Policy, error) {
 	mode := ClientSubnetMode(strings.ToLower(strings.TrimSpace(string(options.ClientSubnetMode))))
 	if mode == "" {
 		mode = ModePeer
@@ -72,15 +74,6 @@ func NewPolicyWithOptions(defaultProfile string, profiles map[string]Profile, op
 	if mode == ModeDisabled {
 		return &Policy{mode: ModeDisabled}, nil
 	}
-	if defaultProfile == "" {
-		return nil, fmt.Errorf("default ECS profile cannot be empty")
-	}
-	if len(profiles) == 0 {
-		return nil, fmt.Errorf("at least one ECS profile is required")
-	}
-	if len(optimizations) == 0 {
-		return nil, fmt.Errorf("at least one ECS optimization profile is required")
-	}
 
 	normalizedOptimizations := make(map[string]OptimizationProfile, len(optimizations))
 	for name, optimization := range optimizations {
@@ -97,10 +90,12 @@ func NewPolicyWithOptions(defaultProfile string, profiles map[string]Profile, op
 		if optimization.IPv6Prefix < 1 || optimization.IPv6Prefix > 128 {
 			return nil, fmt.Errorf("ECS optimization profile %q ipv6_prefix must be between 1 and 128", name)
 		}
+		optimization.ECSProfile = normalizeName(optimization.ECSProfile)
 		normalizedOptimizations[key] = optimization
 	}
 
 	normalizedProfiles := make(map[string]Profile, len(profiles))
+	profileAddresses := make(map[string]netip.Addr, len(profiles))
 	for name, profile := range profiles {
 		key := normalizeName(name)
 		if key == "" {
@@ -109,50 +104,109 @@ func NewPolicyWithOptions(defaultProfile string, profiles map[string]Profile, op
 		if _, exists := normalizedProfiles[key]; exists {
 			return nil, fmt.Errorf("duplicate ECS profile name %q after case normalization", name)
 		}
-		profile.OptimizationProfile = normalizeName(profile.OptimizationProfile)
-		_, exists := normalizedOptimizations[profile.OptimizationProfile]
-		if !exists {
-			return nil, fmt.Errorf("ECS profile %q references unknown optimization profile %q", name, profile.OptimizationProfile)
-		}
-		// RFC 7871 requires the ECS Scope Prefix-Length in a query to be zero.
-		// Keep the field explicit in JSON for clarity, but reject non-zero values.
 		if profile.SourceScope != 0 {
 			return nil, fmt.Errorf("ECS profile %q source_scope must be 0 for an outgoing query", name)
 		}
+
+		profile.OptimizationProfile = normalizeName(profile.OptimizationProfile)
+		if profile.ECSIP != "" {
+			if profile.OptimizationProfile != "" {
+				return nil, fmt.Errorf("ECS profile %q cannot set both ecs_ip and optimization_profile", name)
+			}
+			address, err := parseStaticECSAddress(profile.ECSIP)
+			if err != nil {
+				return nil, fmt.Errorf("ECS profile %q has invalid ecs_ip %q: %w", name, profile.ECSIP, err)
+			}
+			profile.ECSIP = address.String()
+			profileAddresses[key] = address
+		} else {
+			if profile.OptimizationProfile == "" {
+				return nil, fmt.Errorf("ECS profile %q requires either ecs_ip or optimization_profile", name)
+			}
+			if _, exists := normalizedOptimizations[profile.OptimizationProfile]; !exists {
+				return nil, fmt.Errorf("ECS profile %q references unknown optimization profile %q", name, profile.OptimizationProfile)
+			}
+		}
 		normalizedProfiles[key] = profile
 	}
-	if _, exists := normalizedProfiles[defaultProfile]; !exists {
-		return nil, fmt.Errorf("default ECS profile %q does not exist", defaultProfile)
+
+	// An ECS Optimized Profile must point to an ECS Profile containing a static
+	// source address. Legacy optimization profiles remain available for
+	// peer-derived ECS and therefore do not require ECSProfile.
+	for name, optimization := range normalizedOptimizations {
+		if optimization.ECSProfile == "" {
+			continue
+		}
+		if _, exists := profileAddresses[optimization.ECSProfile]; !exists {
+			return nil, fmt.Errorf("ECS optimized profile %q references unknown or non-static ECS profile %q", name, optimization.ECSProfile)
+		}
 	}
 
 	normalizedRules := make([]normalizedRule, 0, len(rules))
 	seenRules := make(map[string]struct{}, len(rules))
 	for index, rule := range rules {
-		domain := normalizeDomain(rule.Domain)
 		match := strings.ToLower(strings.TrimSpace(rule.Match))
-		profile := normalizeName(rule.Profile)
-		if !validDomain(domain) {
-			return nil, fmt.Errorf("domain rule %d has invalid domain %q", index, rule.Domain)
-		}
 		if match != "exact" && match != "suffix" {
 			return nil, fmt.Errorf("domain rule %d match must be exact or suffix", index)
 		}
-		if _, exists := normalizedProfiles[profile]; !exists {
-			return nil, fmt.Errorf("domain rule %d references unknown ECS profile %q", index, rule.Profile)
+		domain, err := normalizeRuleDomain(rule.Domain, match)
+		if err != nil {
+			return nil, fmt.Errorf("domain rule %d has invalid domain %q: %w", index, rule.Domain, err)
 		}
+		profile := normalizeName(rule.Profile)
+		profileType := strings.ToLower(strings.TrimSpace(rule.ProfileType))
+		if profileType == "" {
+			// Existing documents omitted profile_type and referenced ECS
+			// Profiles. Retain that interpretation for backward compatibility.
+			profileType = "ecs_profile"
+		}
+
+		var sourceIP netip.Addr
+		var sourcePrefix uint8
+		switch profileType {
+		case "ecs_profile":
+			profileConfig, exists := normalizedProfiles[profile]
+			if !exists {
+				return nil, fmt.Errorf("domain rule %d references unknown ECS profile %q", index, rule.Profile)
+			}
+			if address, exists := profileAddresses[profile]; exists {
+				sourceIP = address
+				sourcePrefix = 32
+				if address.Is6() {
+					sourcePrefix = 128
+				}
+			} else if profileConfig.OptimizationProfile == "" {
+				return nil, fmt.Errorf("domain rule %d references ECS profile %q without an ECS IP", index, rule.Profile)
+			}
+		case "ecs_optimized_profile":
+			optimization, exists := normalizedOptimizations[profile]
+			if !exists {
+				return nil, fmt.Errorf("domain rule %d references unknown ECS optimized profile %q", index, rule.Profile)
+			}
+			if optimization.ECSProfile == "" {
+				return nil, fmt.Errorf("domain rule %d references ECS optimized profile %q without an ecs_profile reference", index, rule.Profile)
+			}
+			sourceIP = profileAddresses[optimization.ECSProfile]
+			sourcePrefix = optimization.IPv4Prefix
+			if sourceIP.Is6() {
+				sourcePrefix = optimization.IPv6Prefix
+			}
+		default:
+			return nil, fmt.Errorf("domain rule %d profile_type must be ecs_profile or ecs_optimized_profile", index)
+		}
+
 		ruleKey := match + ":" + domain
 		if _, exists := seenRules[ruleKey]; exists {
 			return nil, fmt.Errorf("duplicate ECS domain rule %q (%s)", domain, match)
 		}
 		seenRules[ruleKey] = struct{}{}
 		normalizedRules = append(normalizedRules, normalizedRule{
-			domain:  domain,
-			match:   match,
-			profile: profile,
+			domain: domain, match: match, profile: profile, profileType: profileType,
+			sourceIP: sourceIP, sourcePrefix: sourcePrefix,
 		})
 	}
 
-	// Longest suffix first makes selection deterministic. Exact rules are
+	// Longest suffix first makes matching deterministic. Exact rules are
 	// considered separately and always take precedence over suffix rules.
 	sort.SliceStable(normalizedRules, func(i, j int) bool {
 		if len(normalizedRules[i].domain) != len(normalizedRules[j].domain) {
@@ -162,7 +216,6 @@ func NewPolicyWithOptions(defaultProfile string, profiles map[string]Profile, op
 	})
 
 	return &Policy{
-		defaultProfile: defaultProfile,
 		profiles:       normalizedProfiles,
 		optimizations:  normalizedOptimizations,
 		rules:          normalizedRules,
@@ -172,9 +225,9 @@ func NewPolicyWithOptions(defaultProfile string, profiles map[string]Profile, op
 }
 
 // Apply removes incoming ECS options before applying the configured source
-// mode. Peer mode derives the subnet from the transport peer; request mode
-// accepts one ECS option only from a trusted transport peer; disabled mode
-// strips ECS without replacement.
+// mode. ECS is added only for an explicitly mapped domain. Legacy peer/request
+// profiles are retained only when explicitly mapped; disabled mode is a global
+// kill switch.
 func (p *Policy) Apply(request *dns.Msg, clientIP netip.Addr) error {
 	if p == nil {
 		return fmt.Errorf("ECS policy is nil")
@@ -196,10 +249,27 @@ func (p *Policy) Apply(request *dns.Msg, clientIP netip.Addr) error {
 		}
 	}
 
+	// ECS is opt-in by domain. Unmatched requests have any incoming ECS
+	// stripped above and are forwarded without a replacement.
+	rule := p.ruleForDomain(request)
+	if rule == nil {
+		return nil
+	}
+
+	// Static domain mappings take precedence over any client-supplied ECS or
+	// transport-peer address.
+	if rule.sourceIP.IsValid() {
+		return appendStaticSubnet(request, opt, rule.sourceIP, rule.sourcePrefix)
+	}
+
+	// Retain compatibility with old explicitly mapped peer-derived profiles.
+	// The graphical editor removes these legacy entries when their documents
+	// are saved; importantly, they are never used as an implicit default.
+	selectedProfile := p.profiles[rule.profile]
+
 	// Request mode is intentionally restricted to explicitly trusted peers.
-	// It is useful for controlled testing and for deployments where an
-	// upstream-facing client is itself authorized to assert ECS. Untrusted
-	// peers fall back to peer-derived ECS and cannot spoof another subnet.
+	// A static domain mapping above overrides supplied ECS; otherwise trusted
+	// clients may assert their own ECS subnet.
 	if p.mode == ModeRequest && p.isTrustedClient(clientIP) {
 		if len(incomingSubnets) == 1 {
 			if subnet, ok := normalizeRequestedSubnet(incomingSubnets[0]); ok {
@@ -213,8 +283,6 @@ func (p *Policy) Apply(request *dns.Msg, clientIP netip.Addr) error {
 				opt.Option = append(opt.Option, subnet)
 			}
 		}
-		// In request mode, an absent or invalid client ECS does not silently
-		// become a different address derived from the transport peer.
 		return nil
 	}
 
@@ -222,9 +290,10 @@ func (p *Policy) Apply(request *dns.Msg, clientIP netip.Addr) error {
 		return nil
 	}
 
-	profileName := p.profileForDomain(request)
-	profile := p.profiles[profileName]
-	optimization := p.optimizations[profile.OptimizationProfile]
+	if selectedProfile.OptimizationProfile == "" {
+		return nil
+	}
+	optimization := p.optimizations[selectedProfile.OptimizationProfile]
 
 	var family uint16
 	var prefix uint8
@@ -238,10 +307,8 @@ func (p *Policy) Apply(request *dns.Msg, clientIP netip.Addr) error {
 		return nil
 	}
 
-	// A client-supplied ECS Source Prefix-Length is a privacy ceiling. A
-	// forwarding resolver must not disclose more address bits than the client
-	// allowed. If the supplied family cannot be reconciled with the transport
-	// peer address, fail closed and do not add ECS.
+	// A client-supplied ECS Source Prefix-Length is a privacy ceiling for
+	// peer-derived ECS. Static policy mappings intentionally override it.
 	if incomingLimit.present {
 		if !incomingLimit.valid || incomingLimit.family != family || incomingLimit.prefix == 0 {
 			return nil
@@ -251,27 +318,38 @@ func (p *Policy) Apply(request *dns.Msg, clientIP netip.Addr) error {
 		}
 	}
 
-	var address net.IP
-	if family == 1 {
-		masked := netip.PrefixFrom(clientIP, int(prefix)).Masked().Addr()
-		bytes := masked.As4()
-		address = net.IP(bytes[:])
-	} else {
-		masked := netip.PrefixFrom(clientIP, int(prefix)).Masked().Addr()
-		bytes := masked.As16()
-		address = net.IP(bytes[:])
-	}
+	return appendStaticSubnet(request, opt, clientIP, prefix)
+}
 
+func appendStaticSubnet(request *dns.Msg, opt *dns.OPT, address netip.Addr, prefix uint8) error {
+	if !address.IsValid() {
+		return fmt.Errorf("static ECS source address is invalid")
+	}
+	maxPrefix := uint8(32)
+	family := uint16(1)
+	if address.Is6() {
+		maxPrefix = 128
+		family = 2
+	}
+	if prefix > maxPrefix {
+		return fmt.Errorf("static ECS source prefix %d exceeds address width %d", prefix, maxPrefix)
+	}
+	masked := netip.PrefixFrom(address, int(prefix)).Masked().Addr()
+	var bytes []byte
+	if family == 1 {
+		value := masked.As4()
+		bytes = append([]byte(nil), value[:]...)
+	} else {
+		value := masked.As16()
+		bytes = append([]byte(nil), value[:]...)
+	}
 	if opt == nil {
 		opt = newOPT()
 		request.Extra = append(request.Extra, opt)
 	}
 	opt.Option = append(opt.Option, &dns.EDNS0_SUBNET{
-		Code:          dns.EDNS0SUBNET,
-		Family:        family,
-		SourceNetmask: prefix,
-		SourceScope:   0,
-		Address:       address,
+		Code: dns.EDNS0SUBNET, Family: family, SourceNetmask: prefix,
+		SourceScope: 0, Address: net.IP(bytes),
 	})
 	return nil
 }
@@ -374,22 +452,71 @@ func newOPT() *dns.OPT {
 	return opt
 }
 
-func (p *Policy) profileForDomain(request *dns.Msg) string {
+func (p *Policy) ruleForDomain(request *dns.Msg) *normalizedRule {
 	if request == nil || len(request.Question) == 0 {
-		return p.defaultProfile
+		return nil
 	}
 	domain := normalizeDomain(request.Question[0].Name)
-	for _, rule := range p.rules {
+	for index := range p.rules {
+		rule := &p.rules[index]
 		if rule.match == "exact" && domain == rule.domain {
-			return rule.profile
+			return rule
 		}
 	}
-	for _, rule := range p.rules {
+	for index := range p.rules {
+		rule := &p.rules[index]
 		if rule.match == "suffix" && (domain == rule.domain || strings.HasSuffix(domain, "."+rule.domain)) {
-			return rule.profile
+			return rule
 		}
 	}
-	return p.defaultProfile
+	return nil
+}
+
+// profileForDomain is retained for package-level compatibility with callers
+// that need the selected ECS Profile name. Optimized rules resolve to the ECS
+// Profile they reference.
+func (p *Policy) profileForDomain(request *dns.Msg) string {
+	if rule := p.ruleForDomain(request); rule != nil {
+		if rule.profileType == "ecs_optimized_profile" {
+			return p.optimizations[rule.profile].ECSProfile
+		}
+		return rule.profile
+	}
+	return ""
+}
+
+func parseStaticECSAddress(value string) (netip.Addr, error) {
+	if value == "" || strings.TrimSpace(value) != value {
+		return netip.Addr{}, fmt.Errorf("must be a single IP address without surrounding whitespace")
+	}
+	address, err := netip.ParseAddr(value)
+	if err != nil {
+		return netip.Addr{}, err
+	}
+	if address.Zone() != "" || address.Is4In6() || !address.IsGlobalUnicast() {
+		return netip.Addr{}, fmt.Errorf("must be a unicast IPv4 or IPv6 address without a zone or IPv4-mapped notation")
+	}
+	return address, nil
+}
+
+func normalizeRuleDomain(value, match string) (string, error) {
+	if value == "" || strings.TrimSpace(value) != value {
+		return "", fmt.Errorf("domain cannot be empty or contain surrounding whitespace")
+	}
+	lower := strings.ToLower(strings.TrimSuffix(value, "."))
+	if strings.HasPrefix(lower, "*.") {
+		if match != "suffix" {
+			return "", fmt.Errorf("wildcard domains require match: suffix")
+		}
+		lower = strings.TrimPrefix(lower, "*.")
+	}
+	if strings.Contains(lower, "*") {
+		return "", fmt.Errorf("only a leading *. wildcard is supported for suffix rules")
+	}
+	if !validDomain(lower) {
+		return "", fmt.Errorf("domain is not a valid DNS name")
+	}
+	return lower, nil
 }
 
 func removeExistingSubnetOptions(request *dns.Msg) (*dns.OPT, incomingSubnetLimit) {

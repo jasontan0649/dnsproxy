@@ -77,9 +77,14 @@ func TestServerServesFrontendWithoutAPIAuthentication(t *testing.T) {
 	request := httptest.NewRequest(http.MethodGet, "/", nil)
 	response := httptest.NewRecorder()
 	server.Handler().ServeHTTP(response, request)
-	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "DNS Proxy 2.0 Administration") {
-		t.Fatalf("frontend response status=%d body=%q", response.Code, response.Body.String())
+
+	body := response.Body.String()
+	if response.Code != http.StatusOK ||
+		!strings.Contains(body, `<title>DNS Proxy 2.0 — Administration</title>`) ||
+		!strings.Contains(body, `id="auth-panel"`) {
+		t.Fatalf("frontend response status=%d body=%q", response.Code, body)
 	}
+
 	if response.Header().Get("Content-Security-Policy") == "" {
 		t.Fatal("Content-Security-Policy header missing")
 	}

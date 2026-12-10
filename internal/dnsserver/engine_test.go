@@ -278,12 +278,18 @@ func TestClientIPFromRemoteAddr(t *testing.T) {
 	}
 }
 
-func TestEngineInjectsECSIntoUpstreamQuery(t *testing.T) {
+func TestEngineInjectsStaticECSIntoUpstreamQueryForMappedDomain(t *testing.T) {
 	policy, err := ecspolicy.NewPolicy(
-		"default",
-		map[string]ecspolicy.Profile{"default": {OptimizationProfile: "balanced", SourceScope: 0}},
-		map[string]ecspolicy.OptimizationProfile{"balanced": {IPv4Prefix: 24, IPv6Prefix: 64}},
-		nil,
+		"",
+		map[string]ecspolicy.Profile{
+			"TM-Unifi": {ECSIP: "159.1.1.1", SourceScope: 0},
+		},
+		map[string]ecspolicy.OptimizationProfile{
+			"TM-Unifi-Optimized": {ECSProfile: "TM-Unifi", IPv4Prefix: 32, IPv6Prefix: 128},
+		},
+		[]ecspolicy.DomainRule{{
+			Domain: "txrjy.com", Match: "suffix", Profile: "TM-Unifi-Optimized", ProfileType: "ecs_optimized_profile",
+		}},
 	)
 	if err != nil {
 		t.Fatalf("NewPolicy() error = %v", err)
@@ -304,13 +310,13 @@ func TestEngineInjectsECSIntoUpstreamQuery(t *testing.T) {
 			}
 		}
 		if subnet == nil {
-			t.Fatal("upstream query has no ECS option")
+			t.Fatal("upstream query has no ECS option for explicitly mapped domain")
 		}
-		if subnet.Family != 1 || subnet.SourceNetmask != 24 || subnet.SourceScope != 0 {
-			t.Fatalf("ECS fields = family %d, source %d, scope %d; want 1, 24, 0", subnet.Family, subnet.SourceNetmask, subnet.SourceScope)
+		if subnet.Family != 1 || subnet.SourceNetmask != 32 || subnet.SourceScope != 0 {
+			t.Fatalf("ECS fields = family %d, source %d, scope %d; want 1, 32, 0", subnet.Family, subnet.SourceNetmask, subnet.SourceScope)
 		}
-		if !subnet.Address.Equal(net.ParseIP("198.51.100.0").To4()) {
-			t.Fatalf("ECS address = %v, want 198.51.100.0", subnet.Address)
+		if !subnet.Address.Equal(net.ParseIP("159.1.1.1").To4()) {
+			t.Fatalf("ECS address = %v, want 159.1.1.1", subnet.Address)
 		}
 		response := new(dns.Msg)
 		response.SetReply(query)
@@ -321,7 +327,7 @@ func TestEngineInjectsECSIntoUpstreamQuery(t *testing.T) {
 	}
 
 	request := new(dns.Msg)
-	request.SetQuestion("example.com.", dns.TypeA)
+	request.SetQuestion("www.txrjy.com.", dns.TypeA)
 	response := engine.ProcessFromClient(context.Background(), request, clientIP)
 	if response.Rcode != dns.RcodeSuccess {
 		t.Fatalf("response Rcode = %d, want NOERROR", response.Rcode)
@@ -334,15 +340,19 @@ func TestEngineInjectsECSIntoUpstreamQuery(t *testing.T) {
 	}
 }
 
-func TestEngineLogsActualForwardedECSInRequestMode(t *testing.T) {
+func TestEngineLogsActualForwardedStaticECSInRequestMode(t *testing.T) {
 	var logOutput bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logOutput, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
 	ecsPolicy, err := ecspolicy.NewPolicyWithOptions(
-		"default",
-		map[string]ecspolicy.Profile{"default": {OptimizationProfile: "balanced", SourceScope: 0}},
-		map[string]ecspolicy.OptimizationProfile{"balanced": {IPv4Prefix: 24, IPv6Prefix: 64}},
+		"",
+		map[string]ecspolicy.Profile{
+			"TM-Unifi": {ECSIP: "159.1.1.1", SourceScope: 0},
+		},
 		nil,
+		[]ecspolicy.DomainRule{{
+			Domain: "google.com", Match: "exact", Profile: "TM-Unifi", ProfileType: "ecs_profile",
+		}},
 		ecspolicy.PolicyOptions{
 			ClientSubnetMode:   ecspolicy.ModeRequest,
 			TrustedClientCIDRs: []string{"127.0.0.1/32"},
@@ -365,13 +375,13 @@ func TestEngineLogsActualForwardedECSInRequestMode(t *testing.T) {
 		for _, option := range opt.Option {
 			if subnet, ok := option.(*dns.EDNS0_SUBNET); ok {
 				found = true
-				if subnet.Family != 1 || subnet.SourceNetmask != 32 || subnet.Address.String() != "1.2.3.4" {
-					t.Fatalf("upstream ECS = %s/%d family %d, want 1.2.3.4/32 family 1", subnet.Address, subnet.SourceNetmask, subnet.Family)
+				if subnet.Family != 1 || subnet.SourceNetmask != 32 || subnet.Address.String() != "159.1.1.1" {
+					t.Fatalf("upstream ECS = %s/%d family %d, want 159.1.1.1/32 family 1", subnet.Address, subnet.SourceNetmask, subnet.Family)
 				}
 			}
 		}
 		if !found {
-			t.Fatal("upstream request has no ECS option")
+			t.Fatal("upstream request has no static ECS option for the mapped domain")
 		}
 		response := new(dns.Msg)
 		response.SetReply(query)
@@ -397,8 +407,89 @@ func TestEngineLogsActualForwardedECSInRequestMode(t *testing.T) {
 	if response.Rcode != dns.RcodeSuccess {
 		t.Fatalf("response Rcode = %d, want NOERROR", response.Rcode)
 	}
-	if !strings.Contains(logOutput.String(), "subnet=1.2.3.4") {
-		t.Fatalf("debug logs do not show forwarded ECS subnet: %s", logOutput.String())
+	if !strings.Contains(logOutput.String(), "subnet=159.1.1.1") {
+		t.Fatalf("debug logs do not show the mapped static ECS subnet: %s", logOutput.String())
+	}
+}
+
+func TestEngineDoesNotCreateECSOPTForUnmappedPeerDomain(t *testing.T) {
+	ecsPolicy, err := ecspolicy.NewPolicyWithOptions(
+		"", nil, nil, nil,
+		ecspolicy.PolicyOptions{ClientSubnetMode: ecspolicy.ModePeer},
+	)
+	if err != nil {
+		t.Fatalf("NewPolicyWithOptions() error = %v", err)
+	}
+
+	engine, err := NewEngine(resolverFunc(func(_ context.Context, query *dns.Msg) (*dns.Msg, error) {
+		if opt := query.IsEdns0(); opt != nil {
+			t.Fatalf("unmapped domain unexpectedly received an EDNS OPT record: %#v", opt)
+		}
+		response := new(dns.Msg)
+		response.SetReply(query)
+		return response, nil
+	}), slog.New(slog.NewTextHandler(io.Discard, nil)), ecsPolicy)
+	if err != nil {
+		t.Fatalf("NewEngine() error = %v", err)
+	}
+
+	request := new(dns.Msg)
+	request.SetQuestion("example.com.", dns.TypeA)
+	response := engine.ProcessFromClient(context.Background(), request, netip.MustParseAddr("8.8.8.8"))
+	if response.Rcode != dns.RcodeSuccess {
+		t.Fatalf("response Rcode = %d, want NOERROR", response.Rcode)
+	}
+}
+
+func TestEngineStripsClientECSForUnmappedDomainInRequestMode(t *testing.T) {
+	ecsPolicy, err := ecspolicy.NewPolicyWithOptions(
+		"", nil, nil, nil,
+		ecspolicy.PolicyOptions{
+			ClientSubnetMode:   ecspolicy.ModeRequest,
+			TrustedClientCIDRs: []string{"127.0.0.1/32"},
+		},
+	)
+	if err != nil {
+		t.Fatalf("NewPolicyWithOptions() error = %v", err)
+	}
+	ednsPolicy, err := ednspolicy.NewPolicy(true, 1232, false)
+	if err != nil {
+		t.Fatalf("New EDNS policy: %v", err)
+	}
+
+	engine, err := NewEngine(resolverFunc(func(_ context.Context, query *dns.Msg) (*dns.Msg, error) {
+		opt := query.IsEdns0()
+		if opt == nil || opt.UDPSize() != 1232 {
+			t.Fatalf("upstream EDNS OPT = %#v, want UDP size 1232", opt)
+		}
+		for _, option := range opt.Option {
+			if subnet, ok := option.(*dns.EDNS0_SUBNET); ok {
+				t.Fatalf("unmapped domain unexpectedly forwarded ECS %s/%d", subnet.Address, subnet.SourceNetmask)
+			}
+		}
+		response := new(dns.Msg)
+		response.SetReply(query)
+		return response, nil
+	}), slog.New(slog.NewTextHandler(io.Discard, nil)), ednsPolicy, ecsPolicy)
+	if err != nil {
+		t.Fatalf("NewEngine() error = %v", err)
+	}
+
+	request := new(dns.Msg)
+	request.SetQuestion("unmapped.example.", dns.TypeA)
+	opt := &dns.OPT{Hdr: dns.RR_Header{Name: ".", Rrtype: dns.TypeOPT}}
+	opt.Option = append(opt.Option, &dns.EDNS0_SUBNET{
+		Code:          dns.EDNS0SUBNET,
+		Family:        1,
+		SourceNetmask: 32,
+		SourceScope:   0,
+		Address:       net.ParseIP("1.2.3.4").To4(),
+	})
+	request.Extra = append(request.Extra, opt)
+
+	response := engine.ProcessFromClient(context.Background(), request, netip.MustParseAddr("127.0.0.1"))
+	if response.Rcode != dns.RcodeSuccess {
+		t.Fatalf("response Rcode = %d, want NOERROR", response.Rcode)
 	}
 }
 

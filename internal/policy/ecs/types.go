@@ -1,25 +1,31 @@
 package ecs
 
-// Profile selects an optimization profile. SourceScope is retained explicitly
-// in the external schema, but outgoing ECS queries require it to be zero.
+// Profile identifies a single static ECS source address. OptimizationProfile
+// is retained only for backward compatibility with older peer-derived rules;
+// new configurations should provide ECSIP and scope it through domain rules.
 type Profile struct {
-	OptimizationProfile string `json:"optimization_profile"`
+	ECSIP               string `json:"ecs_ip,omitempty"`
+	OptimizationProfile string `json:"optimization_profile,omitempty"`
 	SourceScope         uint8  `json:"source_scope"`
 }
 
-// OptimizationProfile defines the subnet prefix lengths to advertise for each
-// address family. The balanced defaults are IPv4 /24 and IPv6 /64.
+// OptimizationProfile defines source prefix lengths and optionally references
+// the ECS Profile that supplies the static source address. ECSProfile is
+// required when a domain rule selects this as an ECS Optimized Profile.
 type OptimizationProfile struct {
-	IPv4Prefix uint8 `json:"ipv4_prefix"`
-	IPv6Prefix uint8 `json:"ipv6_prefix"`
+	ECSProfile string `json:"ecs_profile,omitempty"`
+	IPv4Prefix uint8  `json:"ipv4_prefix"`
+	IPv6Prefix uint8  `json:"ipv6_prefix"`
 }
 
-// DomainRule maps an exact domain or a domain suffix to a named ECS profile.
-// Suffix matching includes the apex domain and its subdomains.
+// DomainRule explicitly enables ECS for an exact domain or domain suffix by
+// selecting an ECS Profile or ECS Optimized Profile. Unmatched domains get no ECS.
+// For suffix rules, both "txrjy.com" and "*.txrjy.com" are accepted.
 type DomainRule struct {
-	Domain  string `json:"domain"`
-	Match   string `json:"match"`
-	Profile string `json:"profile"`
+	Domain      string `json:"domain"`
+	Match       string `json:"match"`
+	Profile     string `json:"profile"`
+	ProfileType string `json:"profile_type,omitempty"`
 }
 
 type profilesDocument struct {

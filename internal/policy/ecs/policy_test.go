@@ -12,14 +12,12 @@ import (
 
 func testPolicy(t *testing.T) *Policy {
 	t.Helper()
-	policy, err := NewPolicy("default",
+	policy, err := NewPolicy("",
 		map[string]Profile{
-			"default":  {OptimizationProfile: "balanced", SourceScope: 0},
 			"regional": {OptimizationProfile: "regional", SourceScope: 0},
 			"precise":  {OptimizationProfile: "precise", SourceScope: 0},
 		},
 		map[string]OptimizationProfile{
-			"balanced": {IPv4Prefix: 24, IPv6Prefix: 64},
 			"regional": {IPv4Prefix: 16, IPv6Prefix: 48},
 			"precise":  {IPv4Prefix: 32, IPv6Prefix: 128},
 		},
@@ -51,7 +49,7 @@ func subnetOptions(message *dns.Msg) []*dns.EDNS0_SUBNET {
 	return result
 }
 
-func TestApplyInjectsMaskedIPv4ECSWithDefaultProfile(t *testing.T) {
+func TestApplyDoesNotInjectECSForUnmappedIPv4Domain(t *testing.T) {
 	policy := testPolicy(t)
 	request := new(dns.Msg)
 	request.SetQuestion("www.other.net.", dns.TypeA)
@@ -59,21 +57,12 @@ func TestApplyInjectsMaskedIPv4ECSWithDefaultProfile(t *testing.T) {
 	if err := policy.Apply(request, netip.MustParseAddr("198.51.100.123")); err != nil {
 		t.Fatalf("Apply() error = %v", err)
 	}
-
-	subnets := subnetOptions(request)
-	if len(subnets) != 1 {
-		t.Fatalf("ECS option count = %d, want 1", len(subnets))
-	}
-	got := subnets[0]
-	if got.Family != 1 || got.SourceNetmask != 24 || got.SourceScope != 0 {
-		t.Fatalf("ECS fields = family %d, source %d, scope %d; want 1, 24, 0", got.Family, got.SourceNetmask, got.SourceScope)
-	}
-	if !got.Address.Equal(net.ParseIP("198.51.100.0").To4()) {
-		t.Fatalf("ECS IPv4 address = %v, want 198.51.100.0", got.Address)
+	if got := len(subnetOptions(request)); got != 0 {
+		t.Fatalf("unmapped IPv4 query received %d ECS options, want 0", got)
 	}
 }
 
-func TestApplyInjectsMaskedIPv6ECSWithDefaultProfile(t *testing.T) {
+func TestApplyDoesNotInjectECSForUnmappedIPv6Domain(t *testing.T) {
 	policy := testPolicy(t)
 	request := new(dns.Msg)
 	request.SetQuestion("www.other.net.", dns.TypeAAAA)
@@ -81,18 +70,8 @@ func TestApplyInjectsMaskedIPv6ECSWithDefaultProfile(t *testing.T) {
 	if err := policy.Apply(request, netip.MustParseAddr("2001:db8:abcd:1234:5678:9abc:def0:1234")); err != nil {
 		t.Fatalf("Apply() error = %v", err)
 	}
-
-	subnets := subnetOptions(request)
-	if len(subnets) != 1 {
-		t.Fatalf("ECS option count = %d, want 1", len(subnets))
-	}
-	got := subnets[0]
-	if got.Family != 2 || got.SourceNetmask != 64 || got.SourceScope != 0 {
-		t.Fatalf("ECS fields = family %d, source %d, scope %d; want 2, 64, 0", got.Family, got.SourceNetmask, got.SourceScope)
-	}
-	want := net.ParseIP("2001:db8:abcd:1234::")
-	if !got.Address.Equal(want) {
-		t.Fatalf("ECS IPv6 address = %v, want %v", got.Address, want)
+	if got := len(subnetOptions(request)); got != 0 {
+		t.Fatalf("unmapped IPv6 query received %d ECS options, want 0", got)
 	}
 }
 
@@ -170,7 +149,7 @@ func TestApplyDoesNotInjectECSForNonPublicClientAddresses(t *testing.T) {
 func TestApplyHonorsIncomingECSPrivacyCeiling(t *testing.T) {
 	policy := testPolicy(t)
 	request := new(dns.Msg)
-	request.SetQuestion("www.other.net.", dns.TypeA)
+	request.SetQuestion("www.example.com.", dns.TypeA)
 	opt := &dns.OPT{Hdr: dns.RR_Header{Name: ".", Rrtype: dns.TypeOPT}}
 	opt.SetUDPSize(1232)
 	opt.Option = []dns.EDNS0{
@@ -273,9 +252,9 @@ func TestApplyRejectsIncomingECSWithNonZeroScope(t *testing.T) {
 
 func TestNewPolicyRejectsNonZeroOutgoingSourceScope(t *testing.T) {
 	_, err := NewPolicy(
-		"default",
-		map[string]Profile{"default": {OptimizationProfile: "balanced", SourceScope: 1}},
-		map[string]OptimizationProfile{"balanced": {IPv4Prefix: 24, IPv6Prefix: 64}},
+		"",
+		map[string]Profile{"regional": {OptimizationProfile: "regional", SourceScope: 1}},
+		map[string]OptimizationProfile{"regional": {IPv4Prefix: 24, IPv6Prefix: 64}},
 		nil,
 	)
 	if err == nil {
@@ -292,8 +271,8 @@ func TestDomainRulesSelectExactThenLongestSuffix(t *testing.T) {
 		{name: "www.example.com.", want: "regional"},
 		{name: "api.example.com.", want: "precise"},
 		{name: "v2.edge.example.com.", want: "precise"},
-		{name: "notexample.com.", want: "default"},
-		{name: "www.other.net.", want: "default"},
+		{name: "notexample.com."},
+		{name: "www.other.net."},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			request := new(dns.Msg)
@@ -301,11 +280,19 @@ func TestDomainRulesSelectExactThenLongestSuffix(t *testing.T) {
 			if err := policy.Apply(request, netip.MustParseAddr("198.51.100.123")); err != nil {
 				t.Fatalf("Apply() error = %v", err)
 			}
-			got := subnetOptions(request)[0]
-			wantPrefix := uint8(24)
-			if test.want == "regional" {
-				wantPrefix = 16
-			} else if test.want == "precise" {
+			subnets := subnetOptions(request)
+			if test.want == "" {
+				if len(subnets) != 0 {
+					t.Fatalf("unmapped domain received %d ECS options, want 0", len(subnets))
+				}
+				return
+			}
+			if len(subnets) != 1 {
+				t.Fatalf("ECS option count = %d, want 1", len(subnets))
+			}
+			got := subnets[0]
+			wantPrefix := uint8(16)
+			if test.want == "precise" {
 				wantPrefix = 32
 			}
 			if got.SourceNetmask != wantPrefix {
@@ -316,8 +303,8 @@ func TestDomainRulesSelectExactThenLongestSuffix(t *testing.T) {
 }
 
 func TestNewPolicyRejectsInvalidProfileReferencesAndRules(t *testing.T) {
-	baseProfiles := map[string]Profile{"default": {OptimizationProfile: "balanced"}}
-	baseOptimizations := map[string]OptimizationProfile{"balanced": {IPv4Prefix: 24, IPv6Prefix: 64}}
+	baseProfiles := map[string]Profile{"regional": {OptimizationProfile: "regional"}}
+	baseOptimizations := map[string]OptimizationProfile{"regional": {IPv4Prefix: 24, IPv6Prefix: 64}}
 
 	tests := []struct {
 		name          string
@@ -326,13 +313,12 @@ func TestNewPolicyRejectsInvalidProfileReferencesAndRules(t *testing.T) {
 		optimizations map[string]OptimizationProfile
 		rules         []DomainRule
 	}{
-		{name: "missing default", defaultName: "missing", profiles: baseProfiles, optimizations: baseOptimizations},
-		{name: "missing optimization", defaultName: "default", profiles: map[string]Profile{"default": {OptimizationProfile: "missing"}}, optimizations: baseOptimizations},
-		{name: "invalid ipv4 prefix", defaultName: "default", profiles: baseProfiles, optimizations: map[string]OptimizationProfile{"balanced": {IPv4Prefix: 33, IPv6Prefix: 64}}},
-		{name: "invalid ipv6 prefix", defaultName: "default", profiles: baseProfiles, optimizations: map[string]OptimizationProfile{"balanced": {IPv4Prefix: 24, IPv6Prefix: 129}}},
-		{name: "invalid match mode", defaultName: "default", profiles: baseProfiles, optimizations: baseOptimizations, rules: []DomainRule{{Domain: "example.com", Match: "wildcard", Profile: "default"}}},
-		{name: "unknown rule profile", defaultName: "default", profiles: baseProfiles, optimizations: baseOptimizations, rules: []DomainRule{{Domain: "example.com", Match: "exact", Profile: "missing"}}},
-		{name: "invalid domain", defaultName: "default", profiles: baseProfiles, optimizations: baseOptimizations, rules: []DomainRule{{Domain: "not a domain", Match: "exact", Profile: "default"}}},
+		{name: "missing optimization", defaultName: "", profiles: map[string]Profile{"regional": {OptimizationProfile: "missing"}}, optimizations: baseOptimizations},
+		{name: "invalid ipv4 prefix", defaultName: "", profiles: baseProfiles, optimizations: map[string]OptimizationProfile{"regional": {IPv4Prefix: 33, IPv6Prefix: 64}}},
+		{name: "invalid ipv6 prefix", defaultName: "", profiles: baseProfiles, optimizations: map[string]OptimizationProfile{"regional": {IPv4Prefix: 24, IPv6Prefix: 129}}},
+		{name: "invalid match mode", defaultName: "", profiles: baseProfiles, optimizations: baseOptimizations, rules: []DomainRule{{Domain: "example.com", Match: "wildcard", Profile: "regional"}}},
+		{name: "unknown rule profile", defaultName: "", profiles: baseProfiles, optimizations: baseOptimizations, rules: []DomainRule{{Domain: "example.com", Match: "exact", Profile: "missing"}}},
+		{name: "invalid domain", defaultName: "", profiles: baseProfiles, optimizations: baseOptimizations, rules: []DomainRule{{Domain: "not a domain", Match: "exact", Profile: "regional"}}},
 	}
 
 	for _, test := range tests {
@@ -355,11 +341,11 @@ func TestLoadReadsStrictExternalJSONPolicyFiles(t *testing.T) {
 		return path
 	}
 	paths := FilePaths{
-		Profiles:             write("profiles.json", `{"profiles":{"default":{"optimization_profile":"balanced","source_scope":0}}}`),
-		OptimizationProfiles: write("optimization.json", `{"profiles":{"balanced":{"ipv4_prefix":24,"ipv6_prefix":64}}}`),
+		Profiles:             write("profiles.json", `{"profiles":{}}`),
+		OptimizationProfiles: write("optimization.json", `{"profiles":{}}`),
 		DomainProfiles:       write("domains.json", `{"rules":[]}`),
 	}
-	if _, err := Load("default", paths); err != nil {
+	if _, err := Load("", paths); err != nil {
 		t.Fatalf("Load() error = %v", err)
 	}
 }
@@ -375,11 +361,11 @@ func TestLoadRejectsUnknownJSONFields(t *testing.T) {
 		return path
 	}
 	paths := FilePaths{
-		Profiles:             write("profiles.json", `{"profiles":{"default":{"optimization_profile":"balanced","source_scope":0,"unexpected":true}}}`),
-		OptimizationProfiles: write("optimization.json", `{"profiles":{"balanced":{"ipv4_prefix":24,"ipv6_prefix":64}}}`),
+		Profiles:             write("profiles.json", `{"profiles":{"TM":{"ecs_ip":"159.1.1.1","unexpected":true}}}`),
+		OptimizationProfiles: write("optimization.json", `{"profiles":{}}`),
 		DomainProfiles:       write("domains.json", `{"rules":[]}`),
 	}
-	if _, err := Load("default", paths); err == nil {
+	if _, err := Load("", paths); err == nil {
 		t.Fatal("Load() error = nil, want unknown-field error")
 	}
 }
